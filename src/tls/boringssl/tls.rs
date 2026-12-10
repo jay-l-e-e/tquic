@@ -204,7 +204,7 @@ impl Context {
                 let cert = PEM_read_bio_X509(bio, ptr::null_mut(), None, ptr::null_mut());
                 if cert.is_null() {
                     let err = ERR_peek_last_error();
-                    let is_end = ERR_GET_LIB(err) == ERR_LIB_PEM.0
+                    let is_end = i64::from(ERR_GET_LIB(err)) == i64::from(ERR_LIB_PEM.0)
                         && ERR_GET_REASON(err) == PEM_R_NO_START_LINE;
                     ERR_clear_error();
 
