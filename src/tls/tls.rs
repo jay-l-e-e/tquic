@@ -181,6 +181,10 @@ impl TlsConfig {
         Ok(())
     }
 
+    pub fn add_ca_certs_from_pem(&mut self, pem: &[u8]) -> Result<()> {
+        self.tls_ctx.load_verify_locations_from_pem(pem)
+    }
+
     /// Enable certificate compression for one or more algorithms.
     /// Supported algorithms: Zlib, Brotli
     /// Returns Ok(()) on success, Err on failure.
@@ -192,6 +196,10 @@ impl TlsConfig {
             self.tls_ctx.add_cert_compression_alg(algorithm)?;
         }
         Ok(())
+    }
+
+    pub fn set_requested_trust_anchors(&mut self, ids: &[u8]) -> Result<()> {
+        self.tls_ctx.set_requested_trust_anchors(ids)
     }
 
     /// Get the underlying SSL_CTX.
@@ -615,4 +623,4 @@ pub struct TlsError {
 #[path = "boringssl/boringssl.rs"]
 mod boringssl;
 
-mod key;
+pub(crate) mod key;

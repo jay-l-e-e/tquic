@@ -20,30 +20,19 @@ use crate::h3::Result;
 
 /// Return the matched index in the static table.
 pub fn encode_static<T: NameValue>(h: &T) -> Option<(u64, bool)> {
-    let mut name_match = None;
+    let entries = &STATIC_ENCODE_TABLE[find_static_table_range(h.name())?];
 
-    if let Some(name_range) = find_static_table_range(h.name()) {
-        for i in name_range {
-            if STATIC_ENCODE_TABLE[i].1.is_empty() {
-                // Match a Field with name and empty value.
-                return Some((STATIC_ENCODE_TABLE[i].2, false));
-            }
-
-            if h.value().len() == STATIC_ENCODE_TABLE[i].1.len()
-                && h.value() == STATIC_ENCODE_TABLE[i].1
-            {
-                // Match a Field with name and value.
-                return Some((STATIC_ENCODE_TABLE[i].2, true));
-            }
-
-            if name_match.is_none() {
-                // Field name matched but field value not matched.
-                name_match = Some((STATIC_ENCODE_TABLE[i].2, false));
-            }
-        }
+    // Match a Field with name and value.
+    if let Some((_, _, index)) = entries.iter().find(|(_, value, _)| *value == h.value()) {
+        return Some((*index, true));
     }
 
-    name_match
+    // Field name matched but field value not matched.
+    entries
+        .iter()
+        .map(|(_, _, index)| *index)
+        .min()
+        .map(|index| (index, false))
 }
 
 /// Return the field for the given index.
@@ -523,6 +512,22 @@ mod tests {
         let name: &[u8] = b"cookie";
         let value: &[u8] = b"id=100";
         assert_eq!(encode_static(&(name, value)), Some((5, false)));
+    }
+
+    #[test]
+    fn encode_static_with_an_empty_value_matches_the_entry() {
+        let name: &[u8] = b":authority";
+        let value: &[u8] = b"";
+        assert_eq!(encode_static(&(name, value)), Some((0, true)));
+    }
+
+    #[test]
+    fn encode_static_with_name_only_refers_to_the_lowest_index() {
+        let cases: [(&[u8], u64); 2] = [(b":status", 24), (b"access-control-allow-headers", 33)];
+        let value: &[u8] = b"UNKNOWN";
+        for (name, index) in cases {
+            assert_eq!(encode_static(&(name, value)), Some((index, false)));
+        }
     }
 
     #[test]

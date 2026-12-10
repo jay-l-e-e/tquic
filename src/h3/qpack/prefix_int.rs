@@ -55,24 +55,22 @@ pub fn encode_int(mut i: u64, first: u8, n: usize, mut buf: &mut [u8]) -> Result
     Ok(buf_len - buf.len())
 }
 
-/// Decode an integer using Qpack integer representation.                                           
-///
-/// The `n` is the number of bits of the prefix.
-pub fn decode_int(mut buf: &[u8], n: usize) -> Result<(u64, usize)> {
-    let buf_len = buf.len();
+pub fn try_decode_int(buf: &[u8], n: usize) -> Result<Option<(u64, usize)>> {
+    let Some(&first) = buf.first() else {
+        return Ok(None);
+    };
 
     let mask = 2u64.pow(n as u32) - 1;
-    let mut val = u64::from(buf.read_u8()?);
-    val &= mask;
+    let mut val = u64::from(first) & mask;
     if val < mask {
-        return Ok((val, 1));
+        return Ok(Some((val, 1)));
     }
 
     let mut shift = 0;
-    while !buf.is_empty() {
-        let byte = buf.read_u8()?;
+    for (position, &byte) in buf.iter().enumerate().skip(1) {
         let inc = u64::from(byte & 0x7f)
             .checked_shl(shift)
+            .filter(|inc| inc >> shift == u64::from(byte & 0x7f))
             .ok_or(Http3Error::QpackDecompressionFailed)?;
         val = val
             .checked_add(inc)
@@ -80,11 +78,18 @@ pub fn decode_int(mut buf: &[u8], n: usize) -> Result<(u64, usize)> {
         shift += 7;
 
         if byte & 0x80 == 0 {
-            return Ok((val, buf_len - buf.len()));
+            return Ok(Some((val, position + 1)));
         }
     }
 
-    Err(Http3Error::QpackDecompressionFailed)
+    Ok(None)
+}
+
+/// Decode an integer using Qpack integer representation.                                           
+///
+/// The `n` is the number of bits of the prefix.
+pub fn decode_int(buf: &[u8], n: usize) -> Result<(u64, usize)> {
+    try_decode_int(buf, n)?.ok_or(Http3Error::QpackDecompressionFailed)
 }
 
 #[cfg(test)]

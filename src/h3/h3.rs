@@ -34,6 +34,10 @@ pub struct Http3Config {
     /// The decoder specifies an upper bound on the number of streams that
     /// can be blocked using the SETTINGS_QPACK_BLOCKED_STREAMS setting.
     qpack_blocked_streams: Option<u64>,
+
+    is_datagram_enabled: bool,
+
+    is_grease_enabled: bool,
 }
 
 impl Http3Config {
@@ -43,6 +47,8 @@ impl Http3Config {
             max_field_section_size: None,
             qpack_max_table_capacity: None,
             qpack_blocked_streams: None,
+            is_datagram_enabled: false,
+            is_grease_enabled: false,
         })
     }
 
@@ -62,6 +68,14 @@ impl Http3Config {
     /// The default value is `0`.
     pub fn set_qpack_blocked_streams(&mut self, v: u64) {
         self.qpack_blocked_streams = Some(v);
+    }
+
+    pub fn enable_datagram(&mut self, v: bool) {
+        self.is_datagram_enabled = v;
+    }
+
+    pub fn enable_grease(&mut self, v: bool) {
+        self.is_grease_enabled = v;
     }
 }
 
@@ -233,9 +247,9 @@ mod tests {
 pub use error::Http3Error;
 
 #[path = "qpack/qpack.rs"]
-mod qpack;
+pub(crate) mod qpack;
 
 pub mod connection;
 mod error;
-mod frame;
-mod stream;
+pub(crate) mod frame;
+pub(crate) mod stream;

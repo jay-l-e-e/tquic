@@ -21,6 +21,7 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::cmp;
 use std::collections::VecDeque;
+use std::mem;
 use std::net::SocketAddr;
 use std::rc::Rc;
 use std::time;
@@ -38,6 +39,7 @@ use self::space::BufferType;
 use self::space::PacketNumSpace;
 use self::space::RateSamplePacketState;
 use self::space::SpaceId;
+use self::stream::SendBuf;
 use self::stream::Stream;
 use self::stream::StreamIter;
 use self::timer::Timer;
@@ -1556,9 +1558,9 @@ impl Connection {
         // Prepare and encode packet header (except for the Length and Packet Number field)
         let space_id = self.get_space_id(pkt_type, path_id)?;
         let (pkt_num, pkt_num_len) = {
+            let pkt_num = self.spaces.next_pkt_num();
             let space = self.spaces.get_mut(space_id).ok_or(Error::InternalError)?;
             let largest_acked = space.get_largest_acked_pkt();
-            let pkt_num = space.next_pkt_num;
             let pkt_num_len = packet::packet_num_len(pkt_num, largest_acked);
             (pkt_num, pkt_num_len)
         };
@@ -1657,6 +1659,7 @@ impl Connection {
             Err(Error::Done) if write_status.written > 0 => (), // at least one frame was written
             Err(e) => return Err(e),
         };
+        Connection::omit_last_stream_frame_length(&mut out[payload_offset..], &mut write_status)?;
 
         // Fill in Length field of the packet header. This is the length of the
         // remainder of the packet (that is, the Packet Number and Payload
@@ -1782,7 +1785,7 @@ impl Connection {
             .stat_sent_event(1, written as u64);
         {
             let space = self.spaces.get_mut(space_id).ok_or(Error::InternalError)?;
-            space.next_pkt_num += 1;
+            space.next_pkt_num = pkt_num + 1;
             if pkt_type == PacketType::OneRTT {
                 let lowest_1rtt_pkt_num = space.lowest_1rtt_pkt_num;
                 space.lowest_1rtt_pkt_num = cmp::min(lowest_1rtt_pkt_num, pkt_num);
@@ -1874,7 +1877,11 @@ impl Connection {
         self.try_write_stream_control_frames(out, st, pkt_type, path_id)?;
 
         // Write a CRYPTO frame
-        self.try_write_crypto_frame(out, st, pkt_type, path_id)?;
+        if pkt_type == PacketType::Initial {
+            self.try_write_initial_crypto_frames(out, st, path_id)?;
+        } else {
+            self.try_write_crypto_frame(out, st, pkt_type, path_id)?;
+        }
 
         // Write buffered frames
         self.try_write_buffered_frames(out, st, pkt_type, path_id)?;
@@ -2379,19 +2386,112 @@ impl Connection {
         }
 
         let crypto_off = stream.send.send_off();
-        let frame_hdr_len = frame::crypto_header_wire_len(crypto_off);
+        let frame_hdr_len = frame::crypto_header_wire_len(crypto_off, out.len() as u64);
         if out.len() <= frame_hdr_len {
             return Ok(());
         }
 
         let (frame_data_len, _) = stream.send.read(&mut out[frame_hdr_len..])?;
-        frame::encode_crypto_header(crypto_off, frame_data_len as u64, out)?;
-        st.written += frame_hdr_len + frame_data_len;
+        let written = frame::encode_crypto_header(crypto_off, frame_data_len as u64, out)?;
+        out.copy_within(frame_hdr_len..frame_hdr_len + frame_data_len, written);
+        st.written += written + frame_data_len;
         st.frames.push(Frame::Crypto {
             offset: crypto_off,
             length: frame_data_len,
             data: Bytes::default(),
         });
+        st.ack_eliciting = true;
+        st.in_flight = true;
+        st.has_data = true;
+
+        Ok(())
+    }
+
+    fn read_initial_crypto_frames(
+        send: &mut SendBuf,
+        available: usize,
+        capacity: usize,
+        random: &mut impl rand::RngCore,
+    ) -> Result<Vec<Frame>> {
+        let unsent = send.unsent_range();
+        if unsent.start == 0
+            && let Some((first_length, last_length)) =
+                chaos::split_first_flight(unsent.end, available as u64, capacity as u64, random)
+        {
+            let mut first = vec![0; first_length as usize];
+            let (first_length, _) = send.read(&mut first)?;
+            first.truncate(first_length);
+            let last_offset = unsent.end - last_length;
+            let mut last = vec![0; last_length as usize];
+            let last_length = send.read_tail(&mut last);
+            last.truncate(last_length);
+            return Ok(vec![
+                Frame::Crypto {
+                    offset: 0,
+                    length: first_length,
+                    data: Bytes::from(first),
+                },
+                Frame::Crypto {
+                    offset: last_offset,
+                    length: last_length,
+                    data: Bytes::from(last),
+                },
+            ]);
+        }
+        let offset = send.send_off();
+        let mut data = vec![0; available - frame::crypto_header_wire_len(offset, available as u64)];
+        let (length, _) = send.read(&mut data)?;
+        data.truncate(length);
+        Ok(vec![Frame::Crypto {
+            offset,
+            length,
+            data: Bytes::from(data),
+        }])
+    }
+
+    fn try_write_initial_crypto_frames(
+        &mut self,
+        out: &mut [u8],
+        st: &mut FrameWriteStatus,
+        path_id: usize,
+    ) -> Result<()> {
+        let mut crypto_streams = self.crypto_streams.borrow_mut();
+        let stream = crypto_streams.get_mut(Level::Initial)?;
+        let available = out.len() - st.written;
+        if !(stream.is_sendable()
+            && available > frame::MAX_CRYPTO_OVERHEAD
+            && !self.is_closing()
+            && self.paths.get(path_id)?.active())
+        {
+            return Ok(());
+        }
+
+        let mut random = rand::rng();
+        let crypto_frames = Connection::read_initial_crypto_frames(
+            &mut stream.send,
+            available,
+            out.len(),
+            &mut random,
+        )?;
+        let padding = available - crypto_frames.iter().map(Frame::wire_len).sum::<usize>();
+        let is_crypto_alone = st.frames.is_empty();
+        let mut frames = mem::take(&mut st.frames);
+        frames.extend(crypto_frames);
+        if is_crypto_alone && padding > 0 {
+            frames = chaos::protect(frames, padding, &mut random);
+        }
+        st.written = 0;
+        for frame in frames {
+            st.written += frame.to_bytes(&mut out[st.written..])?;
+            st.frames.push(match frame {
+                Frame::Crypto { offset, length, .. } => Frame::Crypto {
+                    offset,
+                    length,
+                    data: Bytes::default(),
+                },
+                frame => frame,
+            });
+        }
         st.ack_eliciting = true;
         st.in_flight = true;
         st.has_data = true;
@@ -2439,7 +2539,8 @@ impl Connection {
             // the frame header.
             // 2. Read the data from the stream's SendBuf.
             // 3. encode the frame header with the updated frame header segments.
-            let frame_hdr_len = frame::stream_header_wire_len(stream_id, stream_off);
+            let frame_hdr_len =
+                frame::stream_header_wire_len(stream_id, stream_off, Some(cap as u64));
 
             // Read stream data and write into the packet buffer directly.
             let (frame_data_len, fin) = stream.send.read(&mut out[len + frame_hdr_len..])?;
@@ -2454,15 +2555,19 @@ impl Connection {
                 Bytes::new()
             };
 
-            frame::encode_stream_header(
+            let written = frame::encode_stream_header(
                 stream_id,
                 stream_off,
-                frame_data_len as u64,
+                Some(frame_data_len as u64),
                 fin,
                 &mut out[len..len + frame_hdr_len],
             )?;
+            out.copy_within(
+                len + frame_hdr_len..len + frame_hdr_len + frame_data_len,
+                len + written,
+            );
 
-            let frame_len = frame_hdr_len + frame_data_len;
+            let frame_len = written + frame_data_len;
             st.written += frame_len;
             len += frame_len;
             cap -= frame_len;
@@ -2626,14 +2731,15 @@ impl Connection {
             return Ok(0);
         }
 
-        let hdr_len = frame::stream_header_wire_len(stream_id, offset);
+        let hdr_len = frame::stream_header_wire_len(stream_id, offset, Some(out.len() as u64));
         let data_len = cmp::min(data.len(), out.len() - hdr_len);
         if data_len < data.len() {
             data.truncate(data_len);
             fin = false;
         }
 
-        frame::encode_stream_header(stream_id, offset, data_len as u64, fin, out)?;
+        let hdr_len =
+            frame::encode_stream_header(stream_id, offset, Some(data_len as u64), fin, out)?;
         out[hdr_len..hdr_len + data.len()].copy_from_slice(&data);
 
         st.written += hdr_len + data_len;
@@ -2649,6 +2755,31 @@ impl Connection {
             data,
         });
         Ok(data_len)
+    }
+
+    fn omit_last_stream_frame_length(out: &mut [u8], st: &mut FrameWriteStatus) -> Result<()> {
+        let Some(&Frame::Stream {
+            stream_id,
+            offset,
+            length,
+            fin,
+            ..
+        }) = st.frames.last()
+        else {
+            return Ok(());
+        };
+        let hdr_len = frame::stream_header_wire_len(stream_id, offset, Some(length as u64));
+        let omitted_hdr_len = frame::stream_header_wire_len(stream_id, offset, None);
+        let written = st.written - hdr_len + omitted_hdr_len;
+        if written < crate::MIN_PAYLOAD_LEN {
+            return Ok(());
+        }
+
+        let start = st.written - length - hdr_len;
+        frame::encode_stream_header(stream_id, offset, None, fin, &mut out[start..])?;
+        out.copy_within(start + hdr_len..st.written, start + omitted_hdr_len);
+        st.written = written;
+        Ok(())
     }
 
     /// Populate a QUIC frame to the give buffer.
@@ -3796,6 +3927,10 @@ impl Connection {
         self.streams.stream_capacity(stream_id)
     }
 
+    pub fn stream_buffered_len(&self, stream_id: u64) -> Result<u64> {
+        self.streams.stream_buffered_len(stream_id)
+    }
+
     /// Return true if the stream has enough send capacity.
     pub fn stream_writable(&mut self, stream_id: u64, len: usize) -> Result<bool> {
         self.streams.stream_writable(stream_id, len)
@@ -4373,6 +4508,7 @@ struct HandshakeStatus {
     completed: bool,
 }
 
+mod chaos;
 mod cid;
 mod flowcontrol;
 pub mod path;
@@ -4382,3 +4518,156 @@ pub(crate) mod rtt;
 pub(crate) mod space;
 pub(crate) mod stream;
 pub(crate) mod timer;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ranges::RangeSet;
+    use crate::tls::Algorithm;
+    use crate::tls::TlsConfig;
+    use crate::tls::key;
+
+    fn create_client() -> Connection {
+        let mut config = Config::new().unwrap();
+        config.set_omit_client_initial_scid(true);
+        config.set_tls_config(TlsConfig::new_client_config(vec![b"h3".to_vec()], false).unwrap());
+        Connection::new_client(
+            &ConnectionId::default(),
+            "127.0.0.1:50000".parse().unwrap(),
+            "127.0.0.1:443".parse().unwrap(),
+            Some("example.com"),
+            &config,
+        )
+        .unwrap()
+    }
+
+    fn open_initial_packet(datagram: &mut [u8]) -> (u64, Vec<Frame>) {
+        let (mut hdr, read) = PacketHeader::from_bytes(datagram, 0).unwrap();
+        let mut cursor = &datagram[read..];
+        let length = cursor.read_varint().unwrap() as usize;
+        let pkt_num_offset = datagram.len() - cursor.len();
+        let mut secret = [0; 32];
+        key::derive_client_initial_secret(
+            &key::derive_initial_secret(&hdr.dcid, hdr.version),
+            &mut secret,
+        )
+        .unwrap();
+        let open = Open::new_with_secret(Algorithm::Aes128Gcm, secret.to_vec()).unwrap();
+        packet::decrypt_header(datagram, pkt_num_offset, &mut hdr, &open, false).unwrap();
+        let pkt_num = packet::decode_packet_num(0, hdr.pkt_num, hdr.pkt_num_len);
+        let payload_offset = pkt_num_offset + hdr.pkt_num_len;
+        let mut payload = packet::decrypt_payload(
+            datagram,
+            payload_offset,
+            length - hdr.pkt_num_len,
+            None,
+            pkt_num,
+            &open,
+        )
+        .unwrap();
+        let mut frames = Vec::new();
+        while !payload.is_empty() {
+            let (frame, length) = Frame::from_bytes(&mut payload, PacketType::Initial).unwrap();
+            frames.push(frame);
+            let _ = payload.split_to(length);
+        }
+        (pkt_num, frames)
+    }
+
+    fn merge_crypto_ranges(frames: &[Frame]) -> Vec<Range<u64>> {
+        let mut ranges: Vec<Range<u64>> = frames
+            .iter()
+            .filter_map(|frame| match frame {
+                Frame::Crypto { offset, length, .. } => Some(*offset..*offset + *length as u64),
+                _ => None,
+            })
+            .collect();
+        ranges.sort_by_key(|range| range.start);
+        ranges.into_iter().fold(Vec::new(), |mut merged, range| {
+            match merged.last_mut() {
+                Some(last) if last.end == range.start => last.end = range.end,
+                _ => merged.push(range),
+            }
+            merged
+        })
+    }
+
+    #[test]
+    fn a_client_hello_longer_than_a_packet_leaves_in_two_initial_packets_laid_out_as_chrome_lays_them_out()
+     {
+        let mut client = create_client();
+        let mut packets = Vec::new();
+        for _ in 0..2 {
+            let mut datagram = [0; 1500];
+            let (written, _) = client.send(&mut datagram).unwrap();
+            assert_eq!(written, crate::MIN_CLIENT_INITIAL_LEN);
+            packets.push(open_initial_packet(&mut datagram[..written]));
+        }
+
+        let (first_pkt_num, first_frames) = &packets[0];
+        let (second_pkt_num, second_frames) = &packets[1];
+        assert_eq!((*first_pkt_num, *second_pkt_num), (1, 2));
+        for frames in [first_frames, second_frames] {
+            assert!(
+                frames
+                    .iter()
+                    .any(|frame| matches!(frame, Frame::Ping { .. }))
+            );
+            assert!(
+                frames
+                    .iter()
+                    .any(|frame| matches!(frame, Frame::Paddings { .. }))
+            );
+        }
+
+        let first_ranges = merge_crypto_ranges(first_frames);
+        let second_ranges = merge_crypto_ranges(second_frames);
+        assert_eq!(first_ranges.len(), 2);
+        assert_eq!(first_ranges[0].start, 0);
+        assert!((55..87).contains(&first_ranges[0].end));
+        assert_eq!(
+            second_ranges,
+            vec![first_ranges[0].end..first_ranges[1].start]
+        );
+        assert!(first_ranges[1].end > crate::MIN_CLIENT_INITIAL_LEN as u64);
+        assert!(
+            client
+                .crypto_streams
+                .borrow_mut()
+                .get_mut(Level::Initial)
+                .unwrap()
+                .send
+                .unsent_range()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_client_initial_that_carries_an_ack_keeps_its_frames_in_order() {
+        let mut client = create_client();
+        let mut ack_ranges = RangeSet::default();
+        ack_ranges.insert(0..1);
+        let ack = Frame::Ack {
+            ack_delay: 0,
+            ack_ranges,
+            ecn_counts: None,
+        };
+        let mut out = [0; crate::MIN_CLIENT_INITIAL_LEN];
+        let mut st = FrameWriteStatus {
+            written: ack.to_bytes(&mut out).unwrap(),
+            frames: vec![ack],
+            ..FrameWriteStatus::default()
+        };
+
+        client
+            .try_write_initial_crypto_frames(&mut out, &mut st, 0)
+            .unwrap();
+
+        assert!(matches!(st.frames[0], Frame::Ack { .. }));
+        assert!(
+            st.frames[1..]
+                .iter()
+                .all(|frame| matches!(frame, Frame::Crypto { .. }))
+        );
+    }
+}

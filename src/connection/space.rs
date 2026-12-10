@@ -243,6 +243,14 @@ impl PacketNumSpaceMap {
         m
     }
 
+    pub fn next_pkt_num(&self) -> u64 {
+        self.spaces
+            .values()
+            .map(|space| space.next_pkt_num)
+            .max()
+            .unwrap_or_default()
+    }
+
     /// Get an immutable reference to the specified space.
     pub fn get(&self, space_id: SpaceId) -> Option<&PacketNumSpace> {
         match space_id {

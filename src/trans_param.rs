@@ -33,6 +33,10 @@ use crate::tls;
 use crate::token::ResetToken;
 use rand::RngCore;
 
+const GREASE_VALUE_LENGTH_LIMIT: u32 = 16;
+
+const GOOGLE_CONNECTION_OPTION_TAG_LENGTH: usize = 4;
+
 fn generate_grease_tp() -> (u64, Vec<u8>) {
     // Known parameter IDs to avoid colliding with
     const KNOWN_IDS: &[u64] = &[
@@ -57,6 +61,7 @@ fn generate_grease_tp() -> (u64, Vec<u8>) {
         0x0020,
         0x4752,
         0x3127,
+        0x3128,
         0xbaad,
         0x0f739bbc1b666d05,
     ];
@@ -73,8 +78,7 @@ fn generate_grease_tp() -> (u64, Vec<u8>) {
         }
     }
 
-    // Prefer small GREASE value lengths like Chrome (0..4 bytes).
-    let len = (rand::rng().next_u32() % 5) as usize;
+    let len = (rand::rng().next_u32() % GREASE_VALUE_LENGTH_LIMIT) as usize;
     let mut val = vec![0u8; len];
     rand::rng().fill_bytes(&mut val);
     (rid, val)
@@ -183,6 +187,8 @@ pub struct TransportParams {
 
     /// Google-specific transport parameter for Initial RTT in microseconds (0x3127).
     pub google_initial_rtt: Option<u32>,
+
+    pub google_connection_options: Option<Vec<[u8; 4]>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -360,6 +366,22 @@ impl TransportParams {
                     tp.google_initial_rtt = Some(u32::try_from(irtt).unwrap_or(u32::MAX));
                 }
 
+                0x3128 => {
+                    if val.len() % GOOGLE_CONNECTION_OPTION_TAG_LENGTH != 0 {
+                        return Err(Error::TransportParameterError);
+                    }
+                    let mut tags =
+                        Vec::with_capacity(val.len() / GOOGLE_CONNECTION_OPTION_TAG_LENGTH);
+                    while !val.is_empty() {
+                        tags.push(
+                            val.read(GOOGLE_CONNECTION_OPTION_TAG_LENGTH)?
+                                .try_into()
+                                .map_err(|_| Error::BufferTooShort)?,
+                        );
+                    }
+                    tp.google_connection_options = Some(tags);
+                }
+
                 // Ignore unknown parameters.
                 _ => (),
             }
@@ -396,6 +418,7 @@ impl TransportParams {
             0xbaad,             // disable_encryption
             0x0f739bbc1b666d05, // enable_multipath
             GREASE_SENTINEL,    // GREASE param (random id/value)
+            0x3128,
         ];
 
         // Shuffle order, but probabilistically omit some optional params to keep size small.
@@ -569,16 +592,21 @@ impl TransportParams {
                 }
             }
             0x3127 => {
-                // Always send. If not configured, randomize a plausible microseconds value.
-                let irtt_us: u32 = tp.google_initial_rtt.unwrap_or_else(|| {
-                    // 1..=500 ms → us
-                    let ms = (1 + (rand::rng().next_u32() % 500)) as u64;
-                    (ms * 1000) as u32
-                });
-                buf.write_varint(0x3127)?;
-                let irtt64 = irtt_us as u64;
-                buf.write_varint(codec::encode_varint_len(irtt64) as u64)?;
-                buf.write_varint(irtt64)?;
+                if let Some(initial_rtt) = tp.google_initial_rtt {
+                    let initial_rtt = u64::from(initial_rtt);
+                    buf.write_varint(0x3127)?;
+                    buf.write_varint(codec::encode_varint_len(initial_rtt) as u64)?;
+                    buf.write_varint(initial_rtt)?;
+                }
+            }
+            0x3128 => {
+                if let Some(tags) = &tp.google_connection_options {
+                    buf.write_varint(0x3128)?;
+                    buf.write_varint((tags.len() * GOOGLE_CONNECTION_OPTION_TAG_LENGTH) as u64)?;
+                    for tag in tags {
+                        buf.write(tag)?;
+                    }
+                }
             }
             0xbaad => {
                 if tp.disable_encryption {
@@ -687,6 +715,7 @@ impl Default for TransportParams {
             version_information: None,
             google_quic_version: None,
             google_initial_rtt: None,
+            google_connection_options: None,
         }
     }
 }
@@ -791,6 +820,7 @@ mod tests {
             version_information: None,
             google_quic_version: None,
             google_initial_rtt: Some(100000),
+            google_connection_options: Some(vec![*b"8AFF", *b"ORIG"]),
         };
 
         // encode on the client side
@@ -801,6 +831,60 @@ mod tests {
         let (tp2, len2) = TransportParams::decode(&raw_params[..len])?;
         assert_eq!(tp, tp2);
         assert_eq!(len, len2);
+
+        Ok(())
+    }
+
+    #[test]
+    fn default_parameters_carry_chrome_connection_options() -> Result<()> {
+        let config = crate::Config::new()?;
+        let mut raw_params = [0; 512];
+        let len = TransportParams::encode(&config.local_transport_params, &mut raw_params)?;
+
+        let (decoded, _) = TransportParams::decode(&raw_params[..len])?;
+        assert_eq!(
+            decoded.google_connection_options,
+            Some(vec![*b"8AFF", *b"ORIG"])
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn google_connection_options_with_a_partial_tag() -> Result<()> {
+        let mut raw_params = [0; 16];
+        let mut buf = &mut raw_params[..];
+        buf.write_varint(0x3128)?;
+        buf.write_varint(5)?;
+        buf.write(b"8AFFO")?;
+        let unwritten = buf.len();
+        let len = raw_params.len() - unwritten;
+
+        assert!(matches!(
+            TransportParams::decode(&raw_params[..len]),
+            Err(Error::TransportParameterError)
+        ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn google_initial_rtt_is_sent_only_when_set() -> Result<()> {
+        let mut raw_params = [0; 256];
+        let len = TransportParams::encode(&TransportParams::default(), &mut raw_params)?;
+        let (unset, _) = TransportParams::decode(&raw_params[..len])?;
+
+        let tp = TransportParams {
+            google_initial_rtt: Some(31_250),
+            ..TransportParams::default()
+        };
+        let len = TransportParams::encode(&tp, &mut raw_params)?;
+        let (set, _) = TransportParams::decode(&raw_params[..len])?;
+
+        assert_eq!(
+            (unset.google_initial_rtt, set.google_initial_rtt),
+            (None, Some(31_250))
+        );
 
         Ok(())
     }

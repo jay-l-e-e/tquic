@@ -12,15 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::collections::hash_map;
 use std::convert::TryFrom;
-use std::mem::MaybeUninit;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use bytes::BytesMut;
 use log::*;
+use rand::RngCore;
 
 use super::Header;
 use super::frame;
@@ -56,6 +57,10 @@ const PRIORITY_INCREMENTAL_DEFAULT: bool = false;
 // Map HTTP/3 urgency to QUIC urgency in a linear way with this offset, i.e., 1 maps to 125.
 const PRIORITY_URGENCY_OFFSET: u8 = 124;
 
+const GREASE_FRAME_PAYLOAD_LENGTH_LIMIT: u32 = 4;
+
+const QPACK_STREAM_READ_BUFFER_SIZE: usize = 4096;
+
 const INITIAL_UNI_STREAM_ID_CLIENT: u64 = 0x2;
 const INITIAL_UNI_STREAM_ID_SERVER: u64 = 0x3;
 
@@ -77,8 +82,11 @@ pub struct Http3Connection {
     /// QPACK decoder.
     qpack_decoder: qpack::QpackDecoder,
 
+    blocked_field_sections: BTreeMap<u64, (u64, Vec<u8>)>,
+
     /// The streams for local QPACK.
-    local_qpack_streams: QpackStreams,
+    local_qpack_encoder_stream: Option<QpackSendStream>,
+    local_qpack_decoder_stream: Option<QpackSendStream>,
     /// The streams for peer QPACK.
     peer_qpack_streams: QpackStreams,
 
@@ -127,6 +135,8 @@ impl Http3Connection {
                 qpack_max_table_capacity: config.qpack_max_table_capacity,
                 qpack_blocked_streams: config.qpack_blocked_streams,
                 connect_protocol_enabled: None,
+                is_datagram_enabled: config.is_datagram_enabled,
+                is_grease_enabled: config.is_grease_enabled,
                 raw: Default::default(),
             },
 
@@ -135,16 +145,20 @@ impl Http3Connection {
                 qpack_max_table_capacity: None,
                 qpack_blocked_streams: None,
                 connect_protocol_enabled: None,
+                is_datagram_enabled: false,
+                is_grease_enabled: false,
                 raw: Default::default(),
             },
 
             qpack_encoder: qpack::QpackEncoder::new(),
-            qpack_decoder: qpack::QpackDecoder::new(),
+            qpack_decoder: qpack::QpackDecoder::with_maximum_capacity(
+                config.qpack_max_table_capacity.unwrap_or_default(),
+            ),
 
-            local_qpack_streams: QpackStreams {
-                encoder_stream_id: None,
-                decoder_stream_id: None,
-            },
+            blocked_field_sections: BTreeMap::new(),
+
+            local_qpack_encoder_stream: None,
+            local_qpack_decoder_stream: None,
 
             peer_qpack_streams: QpackStreams {
                 encoder_stream_id: None,
@@ -306,6 +320,7 @@ impl Http3Connection {
                 self.trace_id, stream_id
             );
             let _ = conn.stream_shutdown(stream_id, crate::Shutdown::Read, 0);
+            self.cancel_field_section(conn, stream_id)?;
         }
 
         let stream = self.streams.get(&stream_id).unwrap();
@@ -324,7 +339,14 @@ impl Http3Connection {
     /// Destroy the given stream.
     pub fn stream_destroy(&mut self, stream_id: u64) {
         trace!("{} destroy stream {}", self.trace_id, stream_id);
-        self.streams.remove(&stream_id);
+        if let Some((header_block, _)) = self
+            .streams
+            .remove(&stream_id)
+            .and_then(|mut stream| stream.take_header_block())
+        {
+            self.qpack_encoder.cancel_section(stream_id, &header_block);
+        }
+        self.blocked_field_sections.remove(&stream_id);
     }
 
     /// Set priority for an HTTP/3 stream.
@@ -346,7 +368,11 @@ impl Http3Connection {
     }
 
     /// Encode HTTP/3 header fields into a field section with QPACK.
-    fn encode_header_fields<T: NameValue>(&mut self, headers: &[T]) -> Result<Bytes> {
+    fn encode_header_fields<T: NameValue>(
+        &mut self,
+        stream_id: u64,
+        headers: &[T],
+    ) -> Result<Bytes> {
         // RFC9114: The default value of max_field_section_size is unlimited.
         let max_field_section_size = self
             .peer_settings
@@ -365,12 +391,8 @@ impl Http3Connection {
             return Err(Http3Error::ExcessiveLoad);
         }
 
-        let mut header_block = BytesMut::zeroed(headers_size);
-        match self.qpack_encoder.encode(headers, header_block.as_mut()) {
-            Ok(v) => {
-                header_block.truncate(v);
-                Ok(header_block.freeze())
-            }
+        match self.qpack_encoder.encode(stream_id, headers) {
+            Ok(header_block) => Ok(Bytes::from(header_block)),
             Err(_) => Err(Http3Error::InternalError),
         }
     }
@@ -422,6 +444,7 @@ impl Http3Connection {
                 return Err(Http3Error::StreamBlocked);
             }
             Err(e) => {
+                self.qpack_encoder.cancel_section(stream_id, &header_block);
                 if conn.stream_finished(stream_id) {
                     self.stream_destroy(stream_id);
                 }
@@ -432,7 +455,10 @@ impl Http3Connection {
 
         // Write HEADERS frame header.
         bytes.truncate(frame_header_len);
-        conn.stream_write(stream_id, bytes.freeze(), false)?;
+        if let Err(e) = conn.stream_write(stream_id, bytes.freeze(), false) {
+            self.qpack_encoder.cancel_section(stream_id, &header_block);
+            return Err(e.into());
+        }
         // Write HEADERS frame payload.
         conn.stream_write(stream_id, header_block, fin)?;
 
@@ -485,7 +511,19 @@ impl Http3Connection {
             stream.mark_priority_initialized();
         }
 
-        let header_block = self.encode_header_fields(headers)?;
+        let encoder_stream_buffered = self.local_qpack_encoder_stream.as_ref().and_then(|stream| {
+            conn.stream_buffered_len(stream.stream_id)
+                .ok()
+                .map(|buffered| buffered + stream.unsent.len() as u64)
+        });
+        self.qpack_encoder
+            .update_encoder_stream_buffered(encoder_stream_buffered);
+
+        let header_block = self.encode_header_fields(stream_id, headers)?;
+        if let Err(e) = self.flush_qpack_encoder_instructions(conn) {
+            self.qpack_encoder.cancel_section(stream_id, &header_block);
+            return Err(e);
+        }
         self.send_header_block(conn, stream_id, header_block, fin)
     }
 
@@ -708,17 +746,22 @@ impl Http3Connection {
         // bidirectional stream limit. If a server receives a PRIORITY_UPDATE (type=0xF0700)
         // with a stream ID that is beyond the stream limits, this SHOULD be treated as
         // a connection error of type H3_ID_ERROR.
-        if !stream_id.is_multiple_of(4) || stream_id > conn.get_streams().peer_max_streams(true) {
+        if !stream_id.is_multiple_of(4)
+            || stream_id / 4 >= conn.get_streams().peer_max_streams(true)
+        {
             return Err(Http3Error::IdError);
         }
 
         let urgency = priority.subject_to_bound();
-        let mut field_value = format!("u={urgency}");
-        if priority.incremental {
-            field_value.push_str(",i");
-        }
-
-        let priority_field_value = field_value.into_bytes();
+        let priority_field_value = [
+            (urgency != PRIORITY_URGENCY_DEFAULT).then(|| format!("u={urgency}")),
+            priority.incremental.then(|| String::from("i")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(", ")
+        .into_bytes();
         let frame_payload_len = codec::encode_varint_len(stream_id) + priority_field_value.len();
 
         // Here, 4 == codec::encode_varint_len(frame::PRIORITY_UPDATE_FRAME_REQUEST_TYPE)
@@ -835,8 +878,7 @@ impl Http3Connection {
         }
     }
 
-    /// Open a new unidirectional stream.
-    fn open_uni_stream(&mut self, conn: &mut Connection, stream_type: u64) -> Result<u64> {
+    fn create_uni_stream(&mut self, conn: &mut Connection, stream_type: u64) -> Result<u64> {
         let stream_id = self.next_uni_stream_id;
 
         let (urgency, incremental) = Self::uni_stream_default_priority(stream_type);
@@ -844,6 +886,15 @@ impl Http3Connection {
         // Note that `StreamLimitError` will be returned if the HTTP/3 critical
         // stream cannot be created due to the concurrency control limit.
         conn.stream_new(stream_id, urgency, incremental)?;
+
+        self.update_next_uni_stream_id()?;
+
+        Ok(stream_id)
+    }
+
+    /// Open a new unidirectional stream.
+    fn open_uni_stream(&mut self, conn: &mut Connection, stream_type: u64) -> Result<u64> {
+        let stream_id = self.create_uni_stream(conn, stream_type)?;
 
         // Uni stream_type encoded len(1~8Bytes).
         let mut bytes = BytesMut::zeroed(8);
@@ -854,45 +905,73 @@ impl Http3Connection {
         bytes.truncate(len);
         conn.stream_write(stream_id, bytes.freeze(), false)?;
 
-        // In order to ensure that stream IDs are not skipped, we calculate the next
-        // available stream ID only after data has been successfully buffered.
-        self.update_next_uni_stream_id()?;
-
         Ok(stream_id)
     }
 
     /// Open QPACK encoder stream.
     fn open_qpack_encoder_stream(&mut self, conn: &mut Connection) -> Result<()> {
-        let stream_id = self.open_uni_stream(conn, stream::QPACK_ENCODER_STREAM_TYPE)?;
+        let stream_id = self.create_uni_stream(conn, stream::QPACK_ENCODER_STREAM_TYPE)?;
 
         // Record the stream ID of the local QPACK encoder stream.
-        self.local_qpack_streams.encoder_stream_id = Some(stream_id);
+        self.local_qpack_encoder_stream = Some(QpackSendStream::new(
+            stream_id,
+            stream::QPACK_ENCODER_STREAM_TYPE,
+        ));
 
         Ok(())
     }
 
     /// Open QPACK decoder stream.
     fn open_qpack_decoder_stream(&mut self, conn: &mut Connection) -> Result<()> {
-        let stream_id = self.open_uni_stream(conn, stream::QPACK_DECODER_STREAM_TYPE)?;
+        let stream_id = self.create_uni_stream(conn, stream::QPACK_DECODER_STREAM_TYPE)?;
 
         // Record the stream ID of the local QPACK decoder stream.
-        self.local_qpack_streams.decoder_stream_id = Some(stream_id);
+        self.local_qpack_decoder_stream = Some(QpackSendStream::new(
+            stream_id,
+            stream::QPACK_DECODER_STREAM_TYPE,
+        ));
 
         Ok(())
     }
 
     /// Send SETTINGS frame to peer.
     fn send_settings_frame(&mut self, conn: &mut Connection, stream_id: u64) -> Result<()> {
+        let mut random = rand::rng();
+        let mut raw = Vec::new();
+
+        if self.local_settings.is_datagram_enabled {
+            raw.push((frame::SETTINGS_H3_DATAGRAM, 1));
+        }
+
+        if self.local_settings.is_grease_enabled {
+            raw.push((
+                frame::generate_reserved_identifier(random.next_u32()),
+                u64::from(random.next_u32()),
+            ));
+        }
+
         let frame = frame::Http3Frame::Settings {
             max_field_section_size: self.local_settings.max_field_section_size,
             qpack_max_table_capacity: self.local_settings.qpack_max_table_capacity,
             qpack_blocked_streams: self.local_settings.qpack_blocked_streams,
             connect_protocol_enabled: self.local_settings.connect_protocol_enabled,
-            raw: Default::default(),
+            raw: Some(raw),
         };
 
         let mut bytes = BytesMut::zeroed(128);
-        let frame_len = frame.encode(bytes.as_mut())?;
+        let mut frame_len = frame.encode(bytes.as_mut())?;
+
+        if self.local_settings.is_grease_enabled {
+            let seed = random.next_u32();
+            let mut payload = vec![0; (seed % GREASE_FRAME_PAYLOAD_LENGTH_LIMIT) as usize];
+            random.fill_bytes(&mut payload);
+            frame_len += frame::Http3Frame::encode_reserved_frame(
+                frame::generate_reserved_identifier(seed),
+                &payload,
+                &mut bytes[frame_len..],
+            )?;
+        }
+
         bytes.truncate(frame_len);
         // RFC9114: Because the contents of the control stream are used to manage the behavior of other streams,
         // endpoints SHOULD provide enough flow-control credit to keep the peer's control stream from becoming blocked.
@@ -949,10 +1028,8 @@ impl Http3Connection {
             }
         };
 
-        // Try to open QPACK encoder/decoder streams, but ignore errors if it fails
-        // since we don't support QPACK dynamic table yet.
-        self.open_qpack_encoder_stream(conn).ok();
         self.open_qpack_decoder_stream(conn).ok();
+        self.open_qpack_encoder_stream(conn).ok();
 
         Ok(())
     }
@@ -1086,12 +1163,111 @@ impl Http3Connection {
         Ok(())
     }
 
-    /// Receive an HTTP/3 HEADERS frame from the peer.
-    fn on_headers_frame_received(
+    fn fail_field_section(
         &mut self,
         conn: &mut Connection,
         stream_id: u64,
-        field_section: Vec<u8>,
+        error: Http3Error,
+    ) -> Result<(u64, Http3Event)> {
+        error!(
+            "{:?} stream {} qpack decode error: {:?}",
+            conn.trace_id(),
+            stream_id,
+            error
+        );
+
+        conn.close(true, error.to_wire(), b"qpack decompression failed")?;
+        Err(error)
+    }
+
+    fn refuse_field_section(
+        &mut self,
+        conn: &mut Connection,
+        stream_id: u64,
+    ) -> Result<(u64, Http3Event)> {
+        conn.stream_shutdown(
+            stream_id,
+            crate::Shutdown::Read,
+            Http3Error::ExcessiveLoad.to_wire(),
+        )?;
+        self.cancel_field_section(conn, stream_id)?;
+
+        Err(Http3Error::ExcessiveLoad)
+    }
+
+    fn flush_qpack_stream(conn: &mut Connection, stream: &mut QpackSendStream) -> Result<()> {
+        if stream.unsent.is_empty() {
+            return Ok(());
+        }
+
+        let written = match conn.stream_write(
+            stream.stream_id,
+            Bytes::copy_from_slice(&stream.unsent),
+            false,
+        ) {
+            Ok(written) => written,
+            Err(crate::Error::Done) => 0,
+            Err(e) => return Err(e.into()),
+        };
+        stream.unsent.drain(..written);
+
+        let _ = conn.stream_want_write(stream.stream_id, !stream.unsent.is_empty());
+
+        Ok(())
+    }
+
+    fn write_qpack_instructions(
+        conn: &mut Connection,
+        stream: Option<&mut QpackSendStream>,
+        instructions: Vec<u8>,
+    ) -> Result<()> {
+        let Some(stream) = stream else {
+            return Ok(());
+        };
+
+        if !instructions.is_empty() && !stream.is_type_written {
+            let mut stream_type = [0; 8];
+            let length = (&mut stream_type[..]).write_varint(stream.stream_type)?;
+            stream.unsent.extend_from_slice(&stream_type[..length]);
+            stream.is_type_written = true;
+        }
+        stream.unsent.extend_from_slice(&instructions);
+
+        Self::flush_qpack_stream(conn, stream)
+    }
+
+    pub fn flush_qpack_streams(&mut self, conn: &mut Connection) -> Result<()> {
+        for stream in [
+            self.local_qpack_encoder_stream.as_mut(),
+            self.local_qpack_decoder_stream.as_mut(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            Self::flush_qpack_stream(conn, stream)?;
+        }
+
+        Ok(())
+    }
+
+    fn flush_qpack_encoder_instructions(&mut self, conn: &mut Connection) -> Result<()> {
+        let instructions = self.qpack_encoder.take_instructions();
+
+        Self::write_qpack_instructions(conn, self.local_qpack_encoder_stream.as_mut(), instructions)
+    }
+
+    fn flush_qpack_decoder_instructions(&mut self, conn: &mut Connection) -> Result<()> {
+        let instructions = self.qpack_decoder.take_instructions();
+
+        Self::write_qpack_instructions(conn, self.local_qpack_decoder_stream.as_mut(), instructions)
+    }
+
+    fn decode_field_section(
+        &mut self,
+        conn: &mut Connection,
+        stream_id: u64,
+        required_insert_count: u64,
+        field_section: &[u8],
     ) -> Result<(u64, Http3Event)> {
         // RFC9114: The default value of max_field_section_size is unlimited.
         let max_field_section_size = self
@@ -1101,21 +1277,18 @@ impl Http3Connection {
 
         let headers = match self
             .qpack_decoder
-            .decode(&field_section[..], max_field_section_size)
-        {
-            Ok(v) => v.0,
-            Err(e) => {
-                error!(
-                    "{:?} stream {} qpack decode error: {:?}",
-                    conn.trace_id(),
-                    stream_id,
-                    e
-                );
-
-                conn.close(true, e.to_wire(), b"qpack decompression failed")?;
-                return Err(e);
-            }
+            .decode(field_section, max_field_section_size)
+            .and_then(|(headers, _)| {
+                self.qpack_decoder
+                    .finish_section(stream_id, required_insert_count)?;
+                Ok(headers)
+            }) {
+            Ok(headers) => headers,
+            Err(Http3Error::ExcessiveLoad) => return self.refuse_field_section(conn, stream_id),
+            Err(e) => return self.fail_field_section(conn, stream_id, e),
         };
+
+        self.flush_qpack_decoder_instructions(conn)?;
 
         let headers_event = Http3Event::Headers {
             headers,
@@ -1123,6 +1296,79 @@ impl Http3Connection {
         };
 
         Ok((stream_id, headers_event))
+    }
+
+    /// Receive an HTTP/3 HEADERS frame from the peer.
+    fn on_headers_frame_received(
+        &mut self,
+        conn: &mut Connection,
+        stream_id: u64,
+        field_section: Vec<u8>,
+    ) -> Result<(u64, Http3Event)> {
+        let required_insert_count = match self
+            .qpack_decoder
+            .read_required_insert_count(&field_section)
+        {
+            Ok(count) => count,
+            Err(e) => return self.fail_field_section(conn, stream_id, e),
+        };
+
+        if required_insert_count <= self.qpack_decoder.inserted_count() {
+            return self.decode_field_section(
+                conn,
+                stream_id,
+                required_insert_count,
+                &field_section,
+            );
+        }
+
+        let blocked_streams_limit = self
+            .local_settings
+            .qpack_blocked_streams
+            .unwrap_or_default();
+
+        if self.blocked_field_sections.len() as u64 >= blocked_streams_limit {
+            return self.fail_field_section(conn, stream_id, Http3Error::QpackDecompressionFailed);
+        }
+
+        self.blocked_field_sections
+            .insert(stream_id, (required_insert_count, field_section));
+
+        Err(Http3Error::Done)
+    }
+
+    fn process_unblocked_field_section(
+        &mut self,
+        conn: &mut Connection,
+    ) -> Result<(u64, Http3Event)> {
+        let inserted_count = self.qpack_decoder.inserted_count();
+        let Some(stream_id) = self
+            .blocked_field_sections
+            .iter()
+            .find(|(_, (required_insert_count, _))| *required_insert_count <= inserted_count)
+            .map(|(stream_id, _)| *stream_id)
+        else {
+            return Err(Http3Error::Done);
+        };
+        let Some((required_insert_count, field_section)) =
+            self.blocked_field_sections.remove(&stream_id)
+        else {
+            return Err(Http3Error::Done);
+        };
+        let event =
+            self.decode_field_section(conn, stream_id, required_insert_count, &field_section)?;
+
+        if conn.stream_finished(stream_id) {
+            self.finish_stream(conn, stream_id);
+        }
+
+        Ok(event)
+    }
+
+    fn cancel_field_section(&mut self, conn: &mut Connection, stream_id: u64) -> Result<()> {
+        self.blocked_field_sections.remove(&stream_id);
+        self.qpack_decoder.cancel_stream(stream_id)?;
+        self.flush_qpack_decoder_instructions(conn)
     }
 
     /// Receive an HTTP/3 DATA frame from the peer.
@@ -1311,8 +1557,24 @@ impl Http3Connection {
                     qpack_max_table_capacity,
                     qpack_blocked_streams,
                     connect_protocol_enabled,
+                    is_datagram_enabled: false,
+                    is_grease_enabled: false,
                     raw,
                 };
+
+                if let Some(maximum_capacity) = qpack_max_table_capacity {
+                    self.qpack_encoder.update_capacity(
+                        maximum_capacity,
+                        self.local_settings
+                            .qpack_max_table_capacity
+                            .unwrap_or_default(),
+                    )?;
+                }
+
+                if let Some(maximum_blocked_streams) = qpack_blocked_streams {
+                    self.qpack_encoder
+                        .update_blocked_streams(maximum_blocked_streams);
+                }
             }
 
             frame::Http3Frame::Headers { field_section } => {
@@ -1374,14 +1636,27 @@ impl Http3Connection {
         conn: &mut Connection,
         stream_id: u64,
     ) -> Result<(u64, Http3Event)> {
-        let mut d: [u8; 4096] = unsafe {
-            #[allow(clippy::uninit_assumed_init, invalid_value)]
-            MaybeUninit::uninit().assume_init()
-        };
+        let is_encoder_stream = self.peer_qpack_streams.encoder_stream_id == Some(stream_id);
+        let mut buffer = [0; QPACK_STREAM_READ_BUFFER_SIZE];
 
-        // We don't support qpack dynamic table yet, so just read and discard all data.
         loop {
-            conn.stream_read(stream_id, &mut d)?;
+            let (read, _) = conn.stream_read(stream_id, &mut buffer)?;
+
+            let (processed, reason): (Result<()>, &[u8]) = match is_encoder_stream {
+                true => (
+                    self.qpack_decoder.process(&buffer[..read]),
+                    b"qpack encoder stream error",
+                ),
+                false => (
+                    self.qpack_encoder.process(&buffer[..read]),
+                    b"qpack decoder stream error",
+                ),
+            };
+
+            if let Err(e) = processed {
+                conn.close(true, e.to_wire(), reason)?;
+                return Err(e);
+            }
         }
     }
 
@@ -1583,6 +1858,10 @@ impl Http3Connection {
         // borrowing `self` for the entire duration of the loop, because we'll need to borrow it
         // again in inner block.
         while let Some(stream) = self.streams.get_mut(&stream_id) {
+            if self.blocked_field_sections.contains_key(&stream_id) {
+                break;
+            }
+
             match stream.state() {
                 Http3StreamState::FrameType => {
                     stream.parse_frame_type(conn)?;
@@ -1661,6 +1940,19 @@ impl Http3Connection {
     }
 
     /// Mark a request or push stream as finished, and add it to the list of finished streams.
+    fn finish_stream(&mut self, conn: &Connection, stream_id: u64) {
+        trace!("{:?} stream {} finished", conn.trace_id(), stream_id);
+        self.process_finished_stream(stream_id);
+
+        // If the HTTP/3 stream has been finished for both reading and writing, we can remove it immediately.
+        if let Some(stream) = self.streams.get_mut(&stream_id)
+            && stream.write_finished()
+        {
+            trace!("{:?} stream {} completed", conn.trace_id(), stream_id);
+            self.stream_destroy(stream_id);
+        }
+    }
+
     fn process_finished_stream(&mut self, stream_id: u64) {
         if let Some(stream) = self.streams.get_mut(&stream_id) {
             if stream.state() == Http3StreamState::ReadFinished {
@@ -1757,22 +2049,16 @@ impl Http3Connection {
                 Err(Http3Error::Done) => None,
                 // If the stream was reset, return a Reset event early, to avoid return a Finished event later.
                 Err(Http3Error::TransportError(crate::Error::StreamReset(e))) => {
+                    self.cancel_field_section(conn, stream_id)?;
                     return Ok((stream_id, Http3Event::Reset(e)));
                 }
                 Err(e) => return Err(e),
             };
 
-            if conn.stream_finished(stream_id) {
-                trace!("{:?} stream {} finished", conn.trace_id(), stream_id);
-                self.process_finished_stream(stream_id);
-
-                // If the HTTP/3 stream has been finished for both reading and writing, we can remove it immediately.
-                if let Some(stream) = self.streams.get_mut(&stream_id)
-                    && stream.write_finished()
-                {
-                    trace!("{:?} stream {} completed", conn.trace_id(), stream_id);
-                    self.stream_destroy(stream_id);
-                }
+            if conn.stream_finished(stream_id)
+                && !self.blocked_field_sections.contains_key(&stream_id)
+            {
+                self.finish_stream(conn, stream_id);
             }
 
             if let Some(ev) = ev {
@@ -1799,6 +2085,8 @@ impl Http3Connection {
             return Err(Http3Error::Done);
         }
 
+        self.flush_qpack_streams(conn)?;
+
         // Process finished HTTP/3 streams.
         if let Some(stream_id) = self.finished_streams.pop_front() {
             return Ok((stream_id, Http3Event::Finished));
@@ -1812,10 +2100,22 @@ impl Http3Connection {
             Err(e) => return Err(e),
         }
 
+        match self.process_unblocked_field_section(conn) {
+            Ok(ev) => return Ok(ev),
+            Err(Http3Error::Done) => (),
+            Err(e) => return Err(e),
+        }
+
         // Process all readable HTTP/3 streams.
         match self.process_readable_streams(conn) {
             Ok(ev) => return Ok(ev),
             // Everything is fine, continue.
+            Err(Http3Error::Done) => (),
+            Err(e) => return Err(e),
+        }
+
+        match self.process_unblocked_field_section(conn) {
+            Ok(ev) => return Ok(ev),
             Err(Http3Error::Done) => (),
             Err(e) => return Err(e),
         }
@@ -1893,6 +2193,8 @@ struct Http3Settings {
     pub qpack_max_table_capacity: Option<u64>,
     pub qpack_blocked_streams: Option<u64>,
     pub connect_protocol_enabled: Option<u64>,
+    pub is_datagram_enabled: bool,
+    pub is_grease_enabled: bool,
     pub raw: Option<Vec<(u64, u64)>>,
 }
 
@@ -1900,6 +2202,24 @@ struct Http3Settings {
 struct QpackStreams {
     pub encoder_stream_id: Option<u64>,
     pub decoder_stream_id: Option<u64>,
+}
+
+struct QpackSendStream {
+    stream_id: u64,
+    stream_type: u64,
+    is_type_written: bool,
+    unsent: Vec<u8>,
+}
+
+impl QpackSendStream {
+    fn new(stream_id: u64, stream_type: u64) -> QpackSendStream {
+        QpackSendStream {
+            stream_id,
+            stream_type,
+            is_type_written: false,
+            unsent: Vec::new(),
+        }
+    }
 }
 
 /// An extensible HTTP/3 Priority Parameters

@@ -127,6 +127,8 @@ pub const MIN_CLIENT_INITIAL_LEN: usize = 1250;
 
 const MIN_PAYLOAD_LEN: usize = 4;
 
+const GOOGLE_CONNECTION_OPTIONS: [[u8; 4]; 2] = [*b"8AFF", *b"ORIG"];
+
 /// Ensure the ACK frame can fit in a single minimum-MTU packet.
 const MAX_ACK_RANGES: usize = 68;
 
@@ -409,9 +411,9 @@ impl Config {
                 chosen_version: QUIC_VERSION_V1,
                 other_versions: vec![grease_ver, QUIC_VERSION_V1],
             }),
-            google_quic_version: Some(QUIC_VERSION_V1),
-            // If not explicitly set by user, this will be randomized per-encode.
+            // If not explicitly set by user, this is not sent.
             google_initial_rtt: None,
+            google_connection_options: Some(GOOGLE_CONNECTION_OPTIONS.to_vec()),
             ..TransportParams::default()
         };
 
@@ -483,7 +485,7 @@ impl Config {
         self.local_transport_params.google_initial_rtt = Some(v);
     }
 
-    /// Disable randomization and clear google_initial_rtt so it is randomized again.
+    /// Clear google_initial_rtt so it is not sent.
     pub fn clear_google_initial_rtt(&mut self) {
         self.local_transport_params.google_initial_rtt = None;
     }

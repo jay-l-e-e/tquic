@@ -189,6 +189,45 @@ impl Context {
         }
     }
 
+    pub fn load_verify_locations_from_pem(&mut self, pem: &[u8]) -> Result<()> {
+        let len = ossl_ssize_t::try_from(pem.len())
+            .map_err(|_| Error::TlsFail("pem bundle is too large".to_string()))?;
+
+        unsafe {
+            let bio = BIO_new_mem_buf(pem.as_ptr() as *const c_void, len);
+            if bio.is_null() {
+                return Err(Error::TlsFail("create pem bio failed".to_string()));
+            }
+
+            let store = SSL_CTX_get_cert_store(self.as_ptr());
+            let result = loop {
+                let cert = PEM_read_bio_X509(bio, ptr::null_mut(), None, ptr::null_mut());
+                if cert.is_null() {
+                    let err = ERR_peek_last_error();
+                    let is_end = ERR_GET_LIB(err) == ERR_LIB_PEM.0
+                        && ERR_GET_REASON(err) == PEM_R_NO_START_LINE;
+                    ERR_clear_error();
+
+                    if is_end {
+                        break Ok(());
+                    }
+
+                    break Err(Error::TlsFail("read pem certificate failed".to_string()));
+                }
+
+                let added = X509_STORE_add_cert(store, cert);
+                X509_free(cert);
+
+                if added != 1 {
+                    break Err(Error::TlsFail("add pem certificate failed".to_string()));
+                }
+            };
+
+            BIO_free(bio);
+            result
+        }
+    }
+
     /// Load a certificate chain from file into ctx. The certificates must be in
     /// PEM format and must be sorted starting with the subject's certificate
     /// (actual client or server certificate), followed by intermediate CA
@@ -410,6 +449,17 @@ impl Context {
                 "Failed to add certificate compression algorithm: {:?}",
                 algorithm
             ))),
+        }
+    }
+
+    pub fn set_requested_trust_anchors(&mut self, ids: &[u8]) -> Result<()> {
+        match unsafe {
+            SSL_CTX_set1_requested_trust_anchors(self.as_mut_ptr(), ids.as_ptr(), ids.len())
+        } {
+            1 => Ok(()),
+            _ => Err(Error::TlsFail(
+                "set requested trust anchors failed".to_string(),
+            )),
         }
     }
 }

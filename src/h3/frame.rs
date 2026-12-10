@@ -32,6 +32,10 @@ pub const SETTINGS_QPACK_MAX_TABLE_CAPACITY: u64 = 0x1;
 pub const SETTINGS_MAX_FIELD_SECTION_SIZE: u64 = 0x6;
 pub const SETTINGS_QPACK_BLOCKED_STREAMS: u64 = 0x7;
 pub const SETTINGS_ENABLE_CONNECT_PROTOCOL: u64 = 0x8;
+pub const SETTINGS_H3_DATAGRAM: u64 = 0x33;
+
+const RESERVED_IDENTIFIER_MULTIPLIER: u64 = 0x1f;
+const RESERVED_IDENTIFIER_OFFSET: u64 = 0x21;
 
 const MAX_SETTINGS_PAYLOAD_SIZE: u64 = 256;
 
@@ -94,6 +98,10 @@ pub enum Http3Frame {
     Unknown { raw_type: u64, payload_length: u64 },
 }
 
+pub fn generate_reserved_identifier(seed: u32) -> u64 {
+    RESERVED_IDENTIFIER_MULTIPLIER * u64::from(seed) + RESERVED_IDENTIFIER_OFFSET
+}
+
 impl Http3Frame {
     /// Encode an HTTP/3 frame.
     pub fn encode(&self, mut b: &mut [u8]) -> Result<usize> {
@@ -123,13 +131,14 @@ impl Http3Frame {
                 qpack_max_table_capacity,
                 qpack_blocked_streams,
                 connect_protocol_enabled,
-                ..
+                raw,
             } => {
                 let len = Self::encode_settings_frame(
                     *max_field_section_size,
                     *qpack_max_table_capacity,
                     *qpack_blocked_streams,
                     *connect_protocol_enabled,
+                    raw.as_deref().unwrap_or_default(),
                     b,
                 )?;
                 b = &mut b[len..];
@@ -248,48 +257,54 @@ impl Http3Frame {
         qpack_max_table_capacity: Option<u64>,
         qpack_blocked_streams: Option<u64>,
         connect_protocol_enabled: Option<u64>,
+        raw: &[(u64, u64)],
         mut buf: &mut [u8],
     ) -> Result<usize> {
         let buf_len = buf.len();
+        let named = [
+            (SETTINGS_MAX_FIELD_SECTION_SIZE, max_field_section_size),
+            (SETTINGS_QPACK_MAX_TABLE_CAPACITY, qpack_max_table_capacity),
+            (SETTINGS_QPACK_BLOCKED_STREAMS, qpack_blocked_streams),
+            (SETTINGS_ENABLE_CONNECT_PROTOCOL, connect_protocol_enabled),
+        ];
+        let mut settings: Vec<(u64, u64)> = named
+            .iter()
+            .filter_map(|(id, val)| val.map(|val| (*id, val)))
+            .chain(
+                raw.iter()
+                    .copied()
+                    .filter(|(id, _)| !named.iter().any(|(named_id, _)| named_id == id)),
+            )
+            .collect();
+        settings.sort_by_key(|(id, _)| *id);
 
         // calculate length of the settings frame
-        let mut frame_len = 0;
-        if let Some(val) = max_field_section_size {
-            frame_len += codec::encode_varint_len(SETTINGS_MAX_FIELD_SECTION_SIZE);
-            frame_len += codec::encode_varint_len(val);
-        }
-        if let Some(val) = qpack_max_table_capacity {
-            frame_len += codec::encode_varint_len(SETTINGS_QPACK_MAX_TABLE_CAPACITY);
-            frame_len += codec::encode_varint_len(val);
-        }
-        if let Some(val) = qpack_blocked_streams {
-            frame_len += codec::encode_varint_len(SETTINGS_QPACK_BLOCKED_STREAMS);
-            frame_len += codec::encode_varint_len(val);
-        }
-        if let Some(val) = connect_protocol_enabled {
-            frame_len += codec::encode_varint_len(SETTINGS_ENABLE_CONNECT_PROTOCOL);
-            frame_len += codec::encode_varint_len(val);
-        }
+        let frame_len: usize = settings
+            .iter()
+            .map(|(id, val)| codec::encode_varint_len(*id) + codec::encode_varint_len(*val))
+            .sum();
 
         // write the type/length/payload fields
         buf.write_varint(SETTINGS_FRAME_TYPE)?;
         buf.write_varint(frame_len as u64)?;
-        if let Some(val) = max_field_section_size {
-            buf.write_varint(SETTINGS_MAX_FIELD_SECTION_SIZE)?;
+        for (id, val) in settings {
+            buf.write_varint(id)?;
             buf.write_varint(val)?;
         }
-        if let Some(val) = qpack_max_table_capacity {
-            buf.write_varint(SETTINGS_QPACK_MAX_TABLE_CAPACITY)?;
-            buf.write_varint(val)?;
-        }
-        if let Some(val) = qpack_blocked_streams {
-            buf.write_varint(SETTINGS_QPACK_BLOCKED_STREAMS)?;
-            buf.write_varint(val)?;
-        }
-        if let Some(val) = connect_protocol_enabled {
-            buf.write_varint(SETTINGS_ENABLE_CONNECT_PROTOCOL)?;
-            buf.write_varint(val)?;
-        }
+
+        Ok(buf_len - buf.len())
+    }
+
+    pub fn encode_reserved_frame(
+        frame_type: u64,
+        payload: &[u8],
+        mut buf: &mut [u8],
+    ) -> Result<usize> {
+        let buf_len = buf.len();
+
+        buf.write_varint(frame_type)?;
+        buf.write_varint(payload.len() as u64)?;
+        buf.write(payload)?;
 
         Ok(buf_len - buf.len())
     }
@@ -524,8 +539,8 @@ mod tests {
             qpack_blocked_streams: Some(0),
             connect_protocol_enabled: Some(1),
             raw: Some(vec![
-                (SETTINGS_MAX_FIELD_SECTION_SIZE, 1024),
                 (SETTINGS_QPACK_MAX_TABLE_CAPACITY, 0),
+                (SETTINGS_MAX_FIELD_SECTION_SIZE, 1024),
                 (SETTINGS_QPACK_BLOCKED_STREAMS, 0),
                 (SETTINGS_ENABLE_CONNECT_PROTOCOL, 1),
             ]),
@@ -535,7 +550,7 @@ mod tests {
         assert_eq!(
             format!("{:?}", frame),
             "SETTINGS max_field_section=Some(1024) qpack_max_table=Some(0) \
-            qpack_blocked=Some(0) raw=Some([(6, 1024), (1, 0), (7, 0), (8, 1)])",
+            qpack_blocked=Some(0) raw=Some([(1, 0), (6, 1024), (7, 0), (8, 1)])",
         );
     }
 

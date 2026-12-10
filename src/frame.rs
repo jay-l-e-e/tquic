@@ -496,7 +496,8 @@ impl Frame {
                 fin,
                 data,
             } => {
-                let written = encode_stream_header(*stream_id, *offset, *length as u64, *fin, b)?;
+                let written =
+                    encode_stream_header(*stream_id, *offset, Some(*length as u64), *fin, b)?;
                 b = &mut b[written..];
                 b.write(data.as_ref())?;
             }
@@ -669,7 +670,7 @@ impl Frame {
             } => 1 + codec::encode_varint_len(*stream_id) + codec::encode_varint_len(*error_code),
 
             Frame::Crypto { offset, data, .. } => {
-                1 + codec::encode_varint_len(*offset) + 2 + data.len()
+                crypto_header_wire_len(*offset, data.len() as u64) + data.len()
             }
 
             Frame::NewToken { token } => {
@@ -681,12 +682,7 @@ impl Frame {
                 offset,
                 data,
                 ..
-            } => {
-                1 + codec::encode_varint_len(*stream_id)
-                    + codec::encode_varint_len(*offset)
-                    + 2
-                    + data.len()
-            }
+            } => stream_header_wire_len(*stream_id, *offset, Some(data.len() as u64)) + data.len(),
 
             Frame::MaxData { max } => 1 + codec::encode_varint_len(*max),
 
@@ -1119,10 +1115,8 @@ impl std::fmt::Debug for Frame {
 }
 
 /// Return the encoded length of CRYPTO frame header.
-pub fn crypto_header_wire_len(offset: u64) -> usize {
-    // Note: `encode_crypto_header()` encode length field in 2 bytes.
-    // The maximum length of crypto data in a CRYPTO frame is 16383.
-    1 + codec::encode_varint_len(offset) + 2
+pub fn crypto_header_wire_len(offset: u64, length: u64) -> usize {
+    1 + codec::encode_varint_len(offset) + codec::encode_varint_len(length)
 }
 
 /// Encode header of CRYPTO frame to the given buffer.
@@ -1131,36 +1125,50 @@ pub fn encode_crypto_header(offset: u64, length: u64, mut b: &mut [u8]) -> Resul
 
     b.write_varint(0x06)?;
     b.write_varint(offset)?;
-    b.write_varint_with_len(length, 2)?;
+    b.write_varint(length)?;
 
     Ok(len - b.len())
 }
 
 /// Return the encoded length of STREAM frame header.
-pub fn stream_header_wire_len(stream_id: u64, offset: u64) -> usize {
-    // Note: `encode_stream_header()` encode length field in 2 bytes.
-    // The maximum length of crypto data in a STREAM frame is 16383.
-    1 + codec::encode_varint_len(stream_id) + codec::encode_varint_len(offset) + 2
+pub fn stream_header_wire_len(stream_id: u64, offset: u64, length: Option<u64>) -> usize {
+    let offset_len = if offset == 0 {
+        0
+    } else {
+        codec::encode_varint_len(offset)
+    };
+    let length_len = length.map_or(0, codec::encode_varint_len);
+    1 + codec::encode_varint_len(stream_id) + offset_len + length_len
 }
 
 /// Encode header of STREAM frame to the given buffer.
 pub fn encode_stream_header(
     stream_id: u64,
     offset: u64,
-    length: u64,
+    length: Option<u64>,
     fin: bool,
     mut b: &mut [u8],
 ) -> Result<usize> {
     let len = b.len();
 
-    let mut frame_type: u8 = 0b00001110; // Always encode offset and length.
+    let mut frame_type: u8 = 0x08;
+    if offset != 0 {
+        frame_type |= 0x04;
+    }
+    if length.is_some() {
+        frame_type |= 0x02;
+    }
     if fin {
         frame_type |= 0x01;
     }
     b.write_varint(u64::from(frame_type))?;
     b.write_varint(stream_id)?;
-    b.write_varint(offset)?;
-    b.write_varint_with_len(length, 2)?;
+    if offset != 0 {
+        b.write_varint(offset)?;
+    }
+    if let Some(length) = length {
+        b.write_varint(length)?;
+    }
 
     Ok(len - b.len())
 }
@@ -1394,12 +1402,12 @@ mod tests {
         let mut buf = [0; 128];
         let len = frame.to_bytes(&mut buf[..])?;
         assert_eq!(len, frame.wire_len());
-        assert_eq!(len, 55);
-        assert_eq!(crypto_header_wire_len(800), 5);
+        assert_eq!(len, 54);
+        assert_eq!(crypto_header_wire_len(800, 50), 4);
 
         let mut buf = Bytes::copy_from_slice(&buf);
         assert_eq!(
-            (frame, 55),
+            (frame, 54),
             Frame::from_bytes(&mut buf, PacketType::OneRTT)?
         );
         assert!(Frame::from_bytes(&mut buf, PacketType::ZeroRTT).is_err());
@@ -1450,7 +1458,8 @@ mod tests {
         let len = frame.to_bytes(&mut buf[..])?;
         assert_eq!(len, frame.wire_len());
         assert_eq!(len, 86);
-        assert_eq!(stream_header_wire_len(4, 800), 6);
+        assert_eq!(stream_header_wire_len(4, 800, Some(80)), 6);
+        assert_eq!(stream_header_wire_len(4, 0, None), 2);
 
         let mut buf = Bytes::copy_from_slice(&buf);
         assert_eq!(

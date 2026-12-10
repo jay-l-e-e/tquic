@@ -507,6 +507,16 @@ impl StreamMap {
         }
     }
 
+    pub fn stream_buffered_len(&self, stream_id: u64) -> Result<u64> {
+        match self.get(stream_id) {
+            Some(s) => {
+                let unsent = s.send.unsent_range();
+                Ok(unsent.end - unsent.start)
+            }
+            None => Err(Error::StreamStateError),
+        }
+    }
+
     /// Return true if the stream has more than `len` bytes of send-side capacity.
     pub fn stream_writable(&mut self, stream_id: u64, len: usize) -> Result<bool> {
         if self.stream_capacity(stream_id)? >= len {
@@ -2578,6 +2588,29 @@ impl SendBuf {
         Ok((out.len() - cap, fin))
     }
 
+    pub fn read_tail(&mut self, out: &mut [u8]) -> usize {
+        let start = self.write_off - out.len() as u64;
+        let pos = self.pos;
+        let mut range = start..self.write_off;
+        let mut len = 0;
+        while range.start != range.end {
+            let data = self.read_range(range.clone());
+            let data_len = data.len();
+            if data_len == 0 {
+                break;
+            }
+            out[len..len + data_len].copy_from_slice(data);
+            len += data_len;
+            range.start += data_len as u64;
+        }
+        if self.unsent_off < start {
+            self.retransmits.insert(self.unsent_off..start);
+        }
+        self.unsent_off = self.write_off;
+        self.pos = pos;
+        len
+    }
+
     /// Return true if there is data to be sent.
     ///
     /// There may be some data inflight that has been sent but not yet acknowledged,
@@ -2852,6 +2885,10 @@ impl SendBuf {
     /// Return true if `STOP_SENDING` frame was received.
     pub fn is_stopped(&self) -> bool {
         self.error.is_some()
+    }
+
+    pub fn unsent_range(&self) -> Range<u64> {
+        self.unsent_off..self.write_off
     }
 
     /// Get the lowest offset of data to be sent.
@@ -3372,4 +3409,27 @@ struct StreamPriorityQueue {
     non_incremental: BinaryHeap<std::cmp::Reverse<u64>>,
     /// Incremental streams.
     incremental: VecDeque<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tail_read_ahead_of_the_unsent_data_leaves_the_data_before_it_to_be_sent_next() {
+        let mut send = SendBuf::new(u64::MAX);
+        send.write(Bytes::from_iter(0..100), false).unwrap();
+
+        let mut head = [0; 10];
+        assert_eq!(send.read(&mut head).unwrap(), (10, false));
+        let mut tail = [0; 20];
+        assert_eq!(send.read_tail(&mut tail), 20);
+        assert_eq!(tail.to_vec(), Vec::from_iter(80..100));
+        assert_eq!(send.unsent_range(), 100..100);
+
+        let mut middle = [0; 100];
+        assert_eq!(send.read(&mut middle).unwrap(), (70, false));
+        assert_eq!(middle[..70].to_vec(), Vec::from_iter(10..80));
+        assert!(!send.ready());
+    }
 }

@@ -1302,8 +1302,8 @@ mod tests {
         let mut b = &mut d[..];
 
         let raw_settings = vec![
-            (SETTINGS_MAX_FIELD_SECTION_SIZE, 0),
             (SETTINGS_QPACK_MAX_TABLE_CAPACITY, 0),
+            (SETTINGS_MAX_FIELD_SECTION_SIZE, 0),
             (SETTINGS_QPACK_BLOCKED_STREAMS, 0),
         ];
 
@@ -1400,8 +1400,8 @@ mod tests {
         let mut b = &mut d[..];
 
         let raw_settings = vec![
-            (SETTINGS_MAX_FIELD_SECTION_SIZE, 0),
             (SETTINGS_QPACK_MAX_TABLE_CAPACITY, 0),
+            (SETTINGS_MAX_FIELD_SECTION_SIZE, 0),
             (SETTINGS_QPACK_BLOCKED_STREAMS, 0),
         ];
 
@@ -1462,8 +1462,8 @@ mod tests {
         let mut b = &mut d[..];
 
         let raw_settings = vec![
-            (SETTINGS_MAX_FIELD_SECTION_SIZE, 0),
             (SETTINGS_QPACK_MAX_TABLE_CAPACITY, 0),
+            (SETTINGS_MAX_FIELD_SECTION_SIZE, 0),
             (SETTINGS_QPACK_BLOCKED_STREAMS, 0),
         ];
 
@@ -1504,8 +1504,8 @@ mod tests {
         let mut b = &mut d[..];
 
         let raw_settings = vec![
-            (SETTINGS_MAX_FIELD_SECTION_SIZE, 0),
             (SETTINGS_QPACK_MAX_TABLE_CAPACITY, 0),
+            (SETTINGS_MAX_FIELD_SECTION_SIZE, 0),
             (SETTINGS_QPACK_BLOCKED_STREAMS, 0),
         ];
 
@@ -1561,8 +1561,8 @@ mod tests {
         let mut b = &mut d[..];
 
         let raw_settings = vec![
-            (SETTINGS_MAX_FIELD_SECTION_SIZE, 0),
             (SETTINGS_QPACK_MAX_TABLE_CAPACITY, 0),
+            (SETTINGS_MAX_FIELD_SECTION_SIZE, 0),
             (SETTINGS_QPACK_BLOCKED_STREAMS, 0),
         ];
 
@@ -1603,8 +1603,8 @@ mod tests {
         let mut b = &mut d[..];
 
         let raw_settings = vec![
-            (SETTINGS_MAX_FIELD_SECTION_SIZE, 0),
             (SETTINGS_QPACK_MAX_TABLE_CAPACITY, 0),
+            (SETTINGS_MAX_FIELD_SECTION_SIZE, 0),
             (SETTINGS_QPACK_BLOCKED_STREAMS, 0),
         ];
 
@@ -1660,8 +1660,8 @@ mod tests {
         let mut b = &mut d[..];
 
         let raw_settings = vec![
-            (SETTINGS_MAX_FIELD_SECTION_SIZE, 0),
             (SETTINGS_QPACK_MAX_TABLE_CAPACITY, 0),
+            (SETTINGS_MAX_FIELD_SECTION_SIZE, 0),
             (SETTINGS_QPACK_BLOCKED_STREAMS, 0),
         ];
 
@@ -1702,8 +1702,8 @@ mod tests {
         let mut b = &mut d[..];
 
         let raw_settings = vec![
-            (SETTINGS_MAX_FIELD_SECTION_SIZE, 0),
             (SETTINGS_QPACK_MAX_TABLE_CAPACITY, 0),
+            (SETTINGS_MAX_FIELD_SECTION_SIZE, 0),
             (SETTINGS_QPACK_BLOCKED_STREAMS, 0),
         ];
 
@@ -1758,8 +1758,8 @@ mod tests {
         let headers_frame = frame::Http3Frame::Headers { field_section };
 
         let raw_settings = vec![
-            (SETTINGS_MAX_FIELD_SECTION_SIZE, 0),
             (SETTINGS_QPACK_MAX_TABLE_CAPACITY, 0),
+            (SETTINGS_MAX_FIELD_SECTION_SIZE, 0),
             (SETTINGS_QPACK_BLOCKED_STREAMS, 0),
         ];
 

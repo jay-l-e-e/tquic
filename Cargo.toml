@@ -32,7 +32,7 @@ ffi = []
 qlog = ["dep:serde", "dep:serde_derive", "dep:serde_with"]
 
 [workspace.dependencies]
-boring-sys-vendit = "0.0.3"
+boring-sys-vendit = "0.0.4"
 brotli = "8.0"
 bytes = "1"
 enumflags2 = "0.7"
