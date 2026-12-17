@@ -2,9 +2,9 @@
 
 This client fork is based on [Tencent TQUIC](https://github.com/Tencent/tquic).
 
-## Client API migration for 0.2.0
+## Client API migration for 0.2.x
 
-Use the 0.2.0 library and headers together. The bundled tools also move to 0.2.0. Callers using the tools library should update their use of ApplicationProto::from_slice, recv_from, log_target and decode_http_body_to_string. The initial socket must stay registered. Sending from an unregistered source address returns `AddrNotAvailable`.
+Use the 0.2.1 library with the headers from the same release. The bundled tools are version 0.2.0. Callers using the tools library should update their use of ApplicationProto::from_slice, recv_from, log_target and decode_http_body_to_string. The initial socket must stay registered. Sending from an unregistered source address returns `AddrNotAvailable`.
 
 The low-level Rust client, C client and command-line client now fail the handshake by default when certificate verification fails. The high-level HTTP/3 client already required verification. Check that the certificate chain and server name are valid in the target environment before upgrading.
 
@@ -48,7 +48,9 @@ On Unix, `quic_conn_set_keylog_fd` and `quic_conn_set_qlog_fd` now duplicate the
 
 The high-level HTTP/3 client only negotiates h3. Treat the records returned by `take_received_sessions` and `take_address_token` as opaque, process-local values. Pass them to `set_resumption` for the same HTTPS origin and verification policy. Passing two empty options clears stored values. File-backed trust stores and custom verifiers without a `certificate_verifier_scope` do not share records between clients. Use a distinct nonempty scope for each custom policy and change it when verification changes.
 
-`Response` includes `decoded_body_limit` and `is_head_request`. Set `is_head_request` for responses to HEAD when constructing a response manually. Both `body_text` and `try_body_text` return an I/O result. Handle malformed data, unsupported encodings and decoding limits before consuming the text. Received header values must be UTF-8.
+`Response` includes `decoded_body_limit` and `is_head_request`. Set `is_head_request` for responses to HEAD when constructing a response manually. Both `body_text` and `try_body_text` return an I/O result. Handle malformed data, unsupported encodings and decoding limits before consuming the text. Received header values must be UTF-8 by default. Calling `use_lossy_response_header_values(exchange_id)` before servicing a queued request replaces malformed UTF-8 in its response header text with U+FFFD. Field names, control characters and content lengths retain their existing checks.
+
+`service_with_request_guard` checks the supplied predicate before opening each pending stream and again immediately before starting the headers. Returning false stops the request with an unprocessed outcome. The predicate can run more than once per exchange.
 
 The high-level client returns only final response headers. When driving it manually, read 103 hints with `take_early_hints` before `take_outcome`. Trailers are validated and discarded. Use the HTTP/3 event API to read them. A reset event can report either a peer reset or a local validation error.
 

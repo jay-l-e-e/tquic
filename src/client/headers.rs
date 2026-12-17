@@ -106,6 +106,11 @@ fn check_field_value(value: &[u8]) -> bool {
 }
 
 pub fn check_response_field(header: &Header) -> bool {
+  check_response_field_bytes(header)
+    && std::str::from_utf8(header.value()).is_ok()
+}
+
+pub(super) fn check_response_field_bytes(header: &Header) -> bool {
   let Ok(name) = std::str::from_utf8(header.name()) else {
     return false;
   };
@@ -120,7 +125,6 @@ pub fn check_response_field(header: &Header) -> bool {
         | "upgrade"
         | "te"
     )
-    && std::str::from_utf8(header.value()).is_ok()
     && check_field_value(header.value())
 }
 

@@ -256,6 +256,7 @@ struct RequestPlan {
 
 struct Exchange {
   last_progress: Instant,
+  use_lossy_header_values: bool,
   plan: Option<RequestPlan>,
   resendable_plan: Option<RequestPlan>,
   stream_id: Option<u64>,
@@ -332,7 +333,12 @@ impl Exchange {
     } else {
       headers.get(1..).unwrap_or_default()
     };
-    if !fields.iter().all(check_response_field) {
+    let check_field = if self.use_lossy_header_values {
+      headers::check_response_field_bytes
+    } else {
+      check_response_field
+    };
+    if !fields.iter().all(check_field) {
       self.reject_message("invalid response field".into());
       return;
     }
@@ -450,6 +456,7 @@ impl Exchange {
 
     Self {
       last_progress: Instant::now(),
+      use_lossy_header_values: false,
       plan: Some(RequestPlan {
         headers: build_headers(&uri, &request),
         priority: read_request_priority(&request),
@@ -1300,6 +1307,7 @@ impl Client {
     &mut self,
     connection_index: u64,
     exchange_id: u64,
+    can_start: &mut impl FnMut(u64) -> bool,
   ) -> AnyError<()> {
     let state_handle = self.state.clone();
 
@@ -1326,6 +1334,11 @@ impl Client {
 
             return;
           };
+
+          if !can_start(exchange_id) {
+            exchange.fail("request cancelled before transmission".to_owned());
+            return;
+          }
 
           let stream_id = match http3.stream_new(connection) {
             Ok(stream_id) => stream_id,
@@ -1354,6 +1367,12 @@ impl Client {
           }
 
           let has_body = !plan.body.is_empty();
+
+          if !can_start(exchange_id) {
+            http3.stream_cancel(connection, stream_id).ok();
+            exchange.fail("request cancelled before transmission".to_owned());
+            return;
+          }
 
           let is_blocked = match http3.send_headers(
             connection,
@@ -1396,7 +1415,10 @@ impl Client {
     Ok(())
   }
 
-  fn start_planned_requests(&mut self) -> AnyError<()> {
+  fn start_planned_requests(
+    &mut self,
+    can_start: &mut impl FnMut(u64) -> bool,
+  ) -> AnyError<()> {
     if !self.check_usable() {
       return Ok(());
     }
@@ -1446,7 +1468,11 @@ impl Client {
       .collect();
 
     for exchange_id in planned {
-      self.start_request_on_connection(connection_index, exchange_id)?;
+      self.start_request_on_connection(
+        connection_index,
+        exchange_id,
+        can_start,
+      )?;
       if self.state.borrow().blocked_stream_limit.is_some() {
         break;
       }
@@ -1618,6 +1644,15 @@ impl Client {
     exchange_id
   }
 
+  pub fn use_lossy_response_header_values(&mut self, exchange_id: u64) {
+    if let Some(exchange) =
+      self.state.borrow_mut().exchanges.get_mut(&exchange_id)
+      && exchange.plan.is_some()
+    {
+      exchange.use_lossy_header_values = true;
+    }
+  }
+
   pub fn start_request<N: AsRef<str>, V: AsRef<str>>(
     &mut self,
     uri: &Url,
@@ -1677,12 +1712,19 @@ impl Client {
   }
 
   pub fn service(&mut self) -> AnyError<()> {
+    self.service_with_request_guard(|_| true)
+  }
+
+  pub fn service_with_request_guard(
+    &mut self,
+    mut can_start: impl FnMut(u64) -> bool,
+  ) -> AnyError<()> {
     self.read_socket()?;
     self.endpoint.on_timeout(Instant::now());
     self.endpoint.resume_verified_handshakes();
     self.endpoint.process_connections()?;
     self.collect_received_sessions();
-    self.start_planned_requests()?;
+    self.start_planned_requests(&mut can_start)?;
     self.endpoint.process_connections()?;
 
     Ok(())
@@ -1749,7 +1791,9 @@ impl Client {
       let progress = if Instant::now() >= deadline {
         self.expire_exchange(exchange_id)
       } else {
-        self.service()
+        self.service_with_request_guard(|id| {
+          id != exchange_id || Instant::now() < deadline
+        })
       };
       if let Err(error) = progress {
         self
@@ -2647,6 +2691,27 @@ mod tests {
       assert!(exchange.is_finished);
       assert!(exchange.error.is_some());
     }
+  }
+
+  #[test]
+  fn lossy_response_text_still_requires_valid_fields() {
+    let url = Url::parse("https://example.org/").unwrap();
+    let build = |name: &[u8], value: &[u8]| {
+      let mut exchange =
+        Exchange::new(url.clone(), RequestOptions::new(HttpMethod::Get));
+      exchange.use_lossy_header_values = true;
+      exchange.receive_headers(vec![
+        Header::new(b":status", b"200"),
+        Header::new(name, value),
+      ]);
+      exchange
+    };
+    let exchange = build(b"field", &[255]);
+    assert!(exchange.error.is_none());
+    assert_eq!(exchange.response_headers["field"], "�");
+    assert!(build(b"field", &[255, 0]).error.is_some());
+    assert!(build(b"content-length", &[255]).error.is_some());
+    assert!(build(b"invalid field", &[255]).error.is_some());
   }
 
   #[test]

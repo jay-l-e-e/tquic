@@ -1859,6 +1859,37 @@ fn wait_for_signal<T>(
 }
 
 #[test]
+fn a_post_cancelled_during_stream_preparation_stays_unsent() {
+  let loopback = serve_loopback(1 << 20);
+  let mut client = build_trusting_client(&loopback);
+  request_address(&mut client, loopback.address, "/").unwrap();
+  let url = Url::parse(&format!("https://{}/guard", loopback.address)).unwrap();
+  for allowed_checks in [0, 1] {
+    let exchange = client
+      .start_request(
+        &url,
+        RequestOptions::<String, String>::new(HttpMethod::Post),
+      )
+      .unwrap();
+    let mut checks = 0;
+    client
+      .service_with_request_guard(|id| {
+        assert_eq!(id, exchange);
+        checks += 1;
+        checks <= allowed_checks
+      })
+      .unwrap();
+    assert_eq!(checks, allowed_checks + 1);
+    assert!(matches!(
+      client.take_outcome(exchange),
+      Some(Err(RequestFailure::Unprocessed(_)))
+    ));
+  }
+  request_address(&mut client, loopback.address, "/after").unwrap();
+  assert_eq!(count_answers(&loopback, "/guard"), 0);
+}
+
+#[test]
 fn an_expired_post_stays_unsent_on_a_ready_connection() {
   let loopback = serve_loopback(1 << 20);
   let mut client = build_trusting_client(&loopback);
