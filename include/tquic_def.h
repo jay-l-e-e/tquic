@@ -10,9 +10,18 @@ struct iovec {
   size_t iov_len;     // number of bytes to transfer
 };
 #else
+#define TQUIC_UNIX 1
 #include <sys/socket.h>
 #include <sys/types.h>
 #endif
+
+#ifndef TQUIC_NO_QLOG
+#define TQUIC_HAS_QLOG 1
+#endif
+
+#define TQUIC_ERR_DONE (-100)
+#define TQUIC_ERR_STREAM_STOPPED (-110)
+#define TQUIC_ERR_STREAM_RESET (-111)
 
 typedef enum http3_error {
     HTTP3_NO_ERROR = 0,

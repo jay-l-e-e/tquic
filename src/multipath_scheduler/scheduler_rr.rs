@@ -28,126 +28,202 @@ use crate::multipath_scheduler::MultipathScheduler;
 /// fully utilized as the distribution across all path is equal. It is for
 /// testing purposes only.
 pub struct RoundRobinScheduler {
-    last: Option<usize>,
+  last: Option<usize>,
 }
 
 impl RoundRobinScheduler {
-    pub fn new(_conf: &MultipathConfig) -> RoundRobinScheduler {
-        RoundRobinScheduler { last: None }
-    }
+  pub fn new(_configuration: &MultipathConfig) -> RoundRobinScheduler {
+    RoundRobinScheduler { last: None }
+  }
 }
 
 impl RoundRobinScheduler {
-    /// Iterate and find the last used path
-    fn find_last(&self, iter: &mut slab::IterMut<Path>, last: usize) -> bool {
-        for (pid, _) in iter.by_ref() {
-            if pid != last {
-                continue;
-            }
-            return true;
-        }
-        false
+  /// Iterate and find the last used path
+  fn check_last_path(
+    &self,
+    paths_iterator: &mut slab::IterMut<Path>,
+    last: usize,
+  ) -> bool {
+    for (path_id, _) in paths_iterator.by_ref() {
+      if path_id != last {
+        continue;
+      }
+      return true;
     }
+    false
+  }
 
-    /// Try to select an available path
-    fn select(&mut self, iter: &mut slab::IterMut<Path>) -> Option<usize> {
-        for (pid, path) in iter.by_ref() {
-            // Skip the path that is not ready for sending non-probing packets.
-            if !path.active() || !path.recovery.can_send() {
-                continue;
-            }
+  /// Try to select an available path
+  fn select(
+    &mut self,
+    paths_iterator: &mut slab::IterMut<Path>,
+    has_preferred: bool,
+  ) -> Option<usize> {
+    for (path_id, path) in paths_iterator.by_ref() {
+      // Skip the path that is not ready for sending non-probing packets.
+      if !path.check_sendable(has_preferred) {
+        continue;
+      }
 
-            self.last = Some(pid);
-            return Some(pid);
-        }
-        None
+      self.last = Some(path_id);
+      return Some(path_id);
     }
+    None
+  }
 }
 
 impl MultipathScheduler for RoundRobinScheduler {
-    /// Select the next path with sufficient congestion window.
-    fn on_select(
-        &mut self,
-        paths: &mut PathMap,
-        spaces: &mut PacketNumSpaceMap,
-        streams: &mut StreamMap,
-    ) -> Result<usize> {
-        let mut iter = paths.iter_mut();
-        let mut exist_last = false;
+  /// Select the next path with sufficient congestion window.
+  fn on_select(
+    &mut self,
+    paths: &mut PathMap,
+    _spaces: &mut PacketNumSpaceMap,
+    _streams: &mut StreamMap,
+  ) -> Result<usize> {
+    let has_preferred = paths.check_has_preferred_path();
+    let mut paths_iterator = paths.iter_mut();
+    let mut has_last_path = false;
 
-        // Iterate and find the last used path
-        if let Some(last) = self.last {
-            if self.find_last(&mut iter, last) {
-                exist_last = true;
-            } else {
-                // The last path has been abandoned
-                iter = paths.iter_mut();
-            }
-        }
-
-        // Find the next available path
-        if let Some(pid) = self.select(&mut iter) {
-            return Ok(pid);
-        }
-        if !exist_last {
-            return Err(Error::Done);
-        }
-
-        let mut iter = paths.iter_mut();
-        if let Some(pid) = self.select(&mut iter) {
-            return Ok(pid);
-        }
-        Err(Error::Done)
+    // Iterate and find the last used path
+    if let Some(last) = self.last {
+      if self.check_last_path(&mut paths_iterator, last) {
+        has_last_path = true;
+      } else {
+        // The last path has been abandoned
+        paths_iterator = paths.iter_mut();
+      }
     }
+
+    // Find the next available path
+    if let Some(path_id) = self.select(&mut paths_iterator, has_preferred) {
+      return Ok(path_id);
+    }
+    if !has_last_path {
+      return Err(Error::Done);
+    }
+
+    let mut paths_iterator = paths.iter_mut();
+    if let Some(path_id) = self.select(&mut paths_iterator, has_preferred) {
+      return Ok(path_id);
+    }
+    Err(Error::Done)
+  }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::multipath_scheduler::tests::*;
+  use super::*;
+  use crate::multipath_scheduler::tests::*;
 
-    #[test]
-    fn round_robin_single_available_path() -> Result<()> {
-        let mut t = MultipathTester::new()?;
+  #[test]
+  fn round_robin_single_available_path() -> Result<()> {
+    let mut tester = MultipathTester::new()?;
 
-        let mut s = RoundRobinScheduler::new(&MultipathConfig::default());
-        assert_eq!(s.on_select(&mut t.paths, &mut t.spaces, &mut t.streams)?, 0);
-        assert_eq!(s.on_select(&mut t.paths, &mut t.spaces, &mut t.streams)?, 0);
-        Ok(())
-    }
+    let mut scheduler = RoundRobinScheduler::new(&MultipathConfig::default());
+    assert_eq!(
+      scheduler.on_select(
+        &mut tester.paths,
+        &mut tester.spaces,
+        &mut tester.streams
+      )?,
+      0
+    );
+    assert_eq!(
+      scheduler.on_select(
+        &mut tester.paths,
+        &mut tester.spaces,
+        &mut tester.streams
+      )?,
+      0
+    );
+    Ok(())
+  }
 
-    #[test]
-    fn round_robin_multi_available_path() -> Result<()> {
-        let mut t = MultipathTester::new()?;
-        t.add_path("127.0.0.1:443", "127.0.0.2:8443", 50)?;
-        t.add_path("127.0.0.1:443", "127.0.0.3:8443", 150)?;
-        t.add_path("127.0.0.1:443", "127.0.0.4:8443", 100)?;
+  #[test]
+  fn round_robin_multi_available_path() -> Result<()> {
+    let mut tester = MultipathTester::new()?;
+    tester.add_path("127.0.0.1:443", "127.0.0.2:8443", 50)?;
+    tester.add_path("127.0.0.1:443", "127.0.0.3:8443", 150)?;
+    tester.add_path("127.0.0.1:443", "127.0.0.4:8443", 100)?;
 
-        let mut s = RoundRobinScheduler::new(&MultipathConfig::default());
-        assert_eq!(s.on_select(&mut t.paths, &mut t.spaces, &mut t.streams)?, 0);
-        assert_eq!(s.on_select(&mut t.paths, &mut t.spaces, &mut t.streams)?, 1);
-        assert_eq!(s.on_select(&mut t.paths, &mut t.spaces, &mut t.streams)?, 2);
-        assert_eq!(s.on_select(&mut t.paths, &mut t.spaces, &mut t.streams)?, 3);
+    let mut scheduler = RoundRobinScheduler::new(&MultipathConfig::default());
+    assert_eq!(
+      scheduler.on_select(
+        &mut tester.paths,
+        &mut tester.spaces,
+        &mut tester.streams
+      )?,
+      0
+    );
+    assert_eq!(
+      scheduler.on_select(
+        &mut tester.paths,
+        &mut tester.spaces,
+        &mut tester.streams
+      )?,
+      1
+    );
+    assert_eq!(
+      scheduler.on_select(
+        &mut tester.paths,
+        &mut tester.spaces,
+        &mut tester.streams
+      )?,
+      2
+    );
+    assert_eq!(
+      scheduler.on_select(
+        &mut tester.paths,
+        &mut tester.spaces,
+        &mut tester.streams
+      )?,
+      3
+    );
 
-        t.set_path_active(1, false)?;
-        assert_eq!(s.on_select(&mut t.paths, &mut t.spaces, &mut t.streams)?, 0);
-        assert_eq!(s.on_select(&mut t.paths, &mut t.spaces, &mut t.streams)?, 2);
+    tester.set_path_active(1, false)?;
+    assert_eq!(
+      scheduler.on_select(
+        &mut tester.paths,
+        &mut tester.spaces,
+        &mut tester.streams
+      )?,
+      0
+    );
+    assert_eq!(
+      scheduler.on_select(
+        &mut tester.paths,
+        &mut tester.spaces,
+        &mut tester.streams
+      )?,
+      2
+    );
 
-        t.set_path_active(3, false)?;
-        assert_eq!(s.on_select(&mut t.paths, &mut t.spaces, &mut t.streams)?, 0);
-        Ok(())
-    }
+    tester.set_path_active(3, false)?;
+    assert_eq!(
+      scheduler.on_select(
+        &mut tester.paths,
+        &mut tester.spaces,
+        &mut tester.streams
+      )?,
+      0
+    );
+    Ok(())
+  }
 
-    #[test]
-    fn round_robin_no_available_path() -> Result<()> {
-        let mut t = MultipathTester::new()?;
-        t.set_path_active(0, false)?;
+  #[test]
+  fn round_robin_no_available_path() -> Result<()> {
+    let mut tester = MultipathTester::new()?;
+    tester.set_path_active(0, false)?;
 
-        let mut s = RoundRobinScheduler::new(&MultipathConfig::default());
-        assert_eq!(
-            s.on_select(&mut t.paths, &mut t.spaces, &mut t.streams),
-            Err(Error::Done)
-        );
-        Ok(())
-    }
+    let mut scheduler = RoundRobinScheduler::new(&MultipathConfig::default());
+    assert_eq!(
+      scheduler.on_select(
+        &mut tester.paths,
+        &mut tester.spaces,
+        &mut tester.streams
+      ),
+      Err(Error::Done)
+    );
+    Ok(())
+  }
 }

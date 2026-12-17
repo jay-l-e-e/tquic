@@ -440,7 +440,7 @@ typedef struct http3_methods_t {
    */
   void (*on_stream_finished)(void *ctx, uint64_t stream_id);
   /**
-   * Called when the stream receives a RESET_STREAM frame from the peer.
+   * Called when a stream is reset locally or by its peer.
    */
   void (*on_stream_reset)(void *ctx, uint64_t stream_id, uint64_t error_code);
   /**
@@ -509,14 +509,14 @@ void quic_config_set_recv_udp_payload_size(struct quic_config_t *config, uint16_
 
 /**
  * Enable the Datagram Packetization Layer Path MTU Discovery
- * default value is true.
+ * default value is false.
  */
 void enable_dplpmtud(struct quic_config_t *config, bool v);
 
 /**
  * Set the maximum outgoing UDP payload size in bytes.
  * It corresponds to the maximum datagram size that DPLPMTUD tries to discovery.
- * The default value is `1200` which means let DPLPMTUD choose a value.
+ * The default value is `1250` bytes.
  */
 void quic_config_set_send_udp_payload_size(struct quic_config_t *config, uintptr_t v);
 
@@ -524,28 +524,28 @@ void quic_config_set_send_udp_payload_size(struct quic_config_t *config, uintptr
  * Set the `initial_max_data` transport parameter. It means the initial
  * value for the maximum amount of data that can be sent on the connection.
  * The value is capped by the setting `max_connection_window`.
- * The default value is `10485760`.
+ * The default value is `15728640`.
  */
 void quic_config_set_initial_max_data(struct quic_config_t *config, uint64_t v);
 
 /**
  * Set the `initial_max_stream_data_bidi_local` transport parameter.
  * The value is capped by the setting `max_stream_window`.
- * The default value is `5242880`.
+ * The default value is `6291456`.
  */
 void quic_config_set_initial_max_stream_data_bidi_local(struct quic_config_t *config, uint64_t v);
 
 /**
  * Set the `initial_max_stream_data_bidi_remote` transport parameter.
  * The value is capped by the setting `max_stream_window`.
- * The default value is `2097152`.
+ * The default value is `6291456`.
  */
 void quic_config_set_initial_max_stream_data_bidi_remote(struct quic_config_t *config, uint64_t v);
 
 /**
  * Set the `initial_max_stream_data_uni` transport parameter.
  * The value is capped by the setting `max_stream_window`.
- * The default value is `1048576`.
+ * The default value is `6291456`.
  */
 void quic_config_set_initial_max_stream_data_uni(struct quic_config_t *config, uint64_t v);
 
@@ -573,7 +573,7 @@ void quic_config_set_max_ack_delay(struct quic_config_t *config, uint64_t v);
  * Set congestion control algorithm that the connection would use.
  */
 void quic_config_set_congestion_control_algorithm(struct quic_config_t *config,
-                                                  enum quic_congestion_control_algorithm v);
+                                                  int v);
 
 /**
  * Set the initial congestion window in packets.
@@ -653,7 +653,7 @@ void quic_config_enable_pacing(struct quic_config_t *config, bool v);
 
 /**
  * Set clock granularity used by the pacer.
- * The default value is 10 milliseconds.
+ * The default value is 1 millisecond.
  */
 void quic_config_set_pacing_granularity(struct quic_config_t *config, uint64_t v);
 
@@ -690,7 +690,7 @@ void quic_config_enable_multipath(struct quic_config_t *config, bool enabled);
  * The default value is MultipathAlgorithm::MinRtt
  */
 void quic_config_set_multipath_algorithm(struct quic_config_t *config,
-                                         enum quic_multipath_algorithm v);
+                                         int v);
 
 /**
  * Set the maximum size of the connection flow control window.
@@ -751,6 +751,8 @@ void quic_config_enable_stateless_reset(struct quic_config_t *config, bool enabl
  * Applicable to Endpoint only.
  */
 void quic_config_set_cid_len(struct quic_config_t *config, uint8_t v);
+
+void quic_config_set_omit_client_initial_scid(struct quic_config_t *config, bool should_omit);
 
 /**
  * Set the anti-amplification factor.
@@ -879,7 +881,7 @@ int quic_tls_config_set_ca_certs(struct quic_tls_config_t *tls_config, const cha
 
 /**
  * Enable certificate compression for one or more algorithms.
- * Supported algorithms: Zlib(1), Brotli(2), Zstd(3).
+ * Supported algorithms: Zlib(1), Brotli(2).
  * The algorithms parameter is an array of algorithm values, and algorithms_len is the array length.
  */
 int quic_tls_config_enable_certificate_compression(struct quic_tls_config_t *tls_config,
@@ -951,6 +953,12 @@ int quic_endpoint_connect(struct quic_endpoint_t *endpoint,
 /**
  * Process an incoming UDP datagram.
  */
+int quic_endpoint_recv_with_traffic_class(struct quic_endpoint_t *endpoint,
+                                          uint8_t *buf,
+                                          size_t buf_len,
+                                          const struct quic_packet_info_t *info,
+                                          uint8_t traffic_class);
+
 int quic_endpoint_recv(struct quic_endpoint_t *endpoint,
                        uint8_t *buf,
                        size_t buf_len,
@@ -970,6 +978,8 @@ void quic_endpoint_on_timeout(struct quic_endpoint_t *endpoint);
  * Process internal events of all tickable connections.
  */
 int quic_endpoint_process_connections(struct quic_endpoint_t *endpoint);
+
+bool quic_endpoint_check_connection_index(struct quic_endpoint_t *endpoint, uint64_t index);
 
 /**
  * Check whether the given connection exists.
@@ -1089,7 +1099,7 @@ int quic_conn_migrate_path(struct quic_conn_t *conn,
 
 /**
  * Return an iterator over path addresses.
- * The caller should properly destroy it by calling `quic_four_tuple_iter_free`.
+ * The caller should properly destroy it by calling `quic_conn_path_iter_free`.
  */
 struct quic_path_address_iter_t *quic_conn_paths(struct quic_conn_t *conn);
 
@@ -1198,8 +1208,11 @@ void quic_conn_set_keylog(struct quic_conn_t *conn, void (*cb)(const uint8_t *da
  * Set keylog file.
  * Note: The API is not applicable for Windows.
  */
-void quic_conn_set_keylog_fd(struct quic_conn_t *conn, int fd);
+#ifndef _WIN32
+int quic_conn_set_keylog_fd(struct quic_conn_t *conn, int fd);
+#endif
 
+#ifndef TQUIC_NO_QLOG
 /**
  * Set the callback of qlog output.
  * `cb` is a callback function that will be called for each qlog.
@@ -1216,7 +1229,10 @@ void quic_conn_set_qlog(struct quic_conn_t *conn,
  * Set qlog file.
  * Note: The API is not applicable for Windows.
  */
-void quic_conn_set_qlog_fd(struct quic_conn_t *conn, int fd, const char *title, const char *desc);
+#ifndef _WIN32
+int quic_conn_set_qlog_fd(struct quic_conn_t *conn, int fd, const char *title, const char *desc);
+#endif
+#endif
 
 /**
  * Close the connection.
@@ -1289,7 +1305,7 @@ int quic_stream_uni_new(struct quic_conn_t *conn,
  */
 int quic_stream_shutdown(struct quic_conn_t *conn,
                          uint64_t stream_id,
-                         enum quic_shutdown direction,
+                         int direction,
                          uint64_t err);
 
 /**

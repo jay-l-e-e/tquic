@@ -69,218 +69,234 @@
 //! every new min and overwrites 2nd & 3rd choices. The same property
 //! holds for 2nd & 3rd best.
 
-#![allow(unused_variables)]
-
 #[derive(Debug, Copy, Clone, Default)]
 pub struct MinMaxSample {
-    /// Round trip count.
-    time: u64,
+  /// Round trip count.
+  time: u64,
 
-    /// Sample value.
-    value: u64,
+  /// Sample value.
+  value: u64,
 }
 
 #[derive(Debug)]
 pub struct MinMax {
-    /// The max lasting time window to pick up the best sample.
-    window: u64,
+  /// The max lasting time window to pick up the best sample.
+  window: u64,
 
-    /// The best, second best, third best samples.
-    samples: [MinMaxSample; 3],
+  /// The best, second best, third best samples.
+  samples: [MinMaxSample; 3],
+  is_initialized: bool,
 }
 
 impl MinMax {
-    pub fn new(window: u64) -> Self {
-        Self {
-            window,
-            samples: [Default::default(); 3],
-        }
+  pub fn new(window: u64) -> Self {
+    Self {
+      window,
+      samples: [Default::default(); 3],
+      is_initialized: false,
+    }
+  }
+
+  /// Set window size.
+  pub fn set_window(&mut self, window: u64) {
+    self.window = window;
+  }
+
+  /// Reset all samples to the given sample.
+  pub fn reset(&mut self, sample: MinMaxSample) {
+    self.is_initialized = true;
+    self.samples.fill(sample)
+  }
+
+  /// As time advances, update the 1st, 2nd, and 3rd choices.
+  fn subwin_update(&mut self, sample: MinMaxSample) {
+    let dt = sample.time.saturating_sub(self.samples[0].time);
+    if dt > self.window {
+      // Passed entire window without a new sample so make 2nd
+      // choice the new sample & 3rd choice the new 2nd choice.
+      // we may have to iterate this since our 2nd choice
+      // may also be outside the window (we checked on entry
+      // that the third choice was in the window).
+      self.samples[0] = self.samples[1];
+      self.samples[1] = self.samples[2];
+      self.samples[2] = sample;
+      if sample.time.saturating_sub(self.samples[0].time) > self.window {
+        self.samples[0] = self.samples[1];
+        self.samples[1] = self.samples[2];
+        self.samples[2] = sample;
+      }
+    } else if self.samples[1].time == self.samples[0].time
+      && dt > self.window / 4_u64
+    {
+      // We've passed a quarter of the window without a new sample
+      // so take a 2nd choice from the 2nd quarter of the window.
+      self.samples[2] = sample;
+      self.samples[1] = sample;
+    } else if self.samples[2].time == self.samples[1].time
+      && dt > self.window / 2_u64
+    {
+      // We've passed half the window without finding a new sample
+      // so take a 3rd choice from the last half of the window
+      self.samples[2] = sample;
+    }
+  }
+
+  /// Check if new measurement updates the 1st, 2nd or 3rd choice max.
+  pub fn update_max(&mut self, time: u64, value: u64) {
+    if time < self.samples[2].time {
+      // Time should be monotonically increasing.
+      return;
     }
 
-    /// Set window size.
-    pub fn set_window(&mut self, window: u64) {
-        self.window = window;
-    }
+    let sample = MinMaxSample { time, value };
 
-    /// Reset all samples to the given sample.
-    pub fn reset(&mut self, sample: MinMaxSample) {
-        self.samples.fill(sample)
-    }
-
-    /// As time advances, update the 1st, 2nd, and 3rd choices.
-    fn subwin_update(&mut self, sample: MinMaxSample) {
-        let dt = sample.time.saturating_sub(self.samples[0].time);
-        if dt > self.window {
-            // Passed entire window without a new sample so make 2nd
-            // choice the new sample & 3rd choice the new 2nd choice.
-            // we may have to iterate this since our 2nd choice
-            // may also be outside the window (we checked on entry
-            // that the third choice was in the window).
-            self.samples[0] = self.samples[1];
-            self.samples[1] = self.samples[2];
-            self.samples[2] = sample;
-            if sample.time.saturating_sub(self.samples[0].time) > self.window {
-                self.samples[0] = self.samples[1];
-                self.samples[1] = self.samples[2];
-                self.samples[2] = sample;
-            }
-        } else if self.samples[1].time == self.samples[0].time && dt > self.window / 4_u64 {
-            // We've passed a quarter of the window without a new sample
-            // so take a 2nd choice from the 2nd quarter of the window.
-            self.samples[2] = sample;
-            self.samples[1] = sample;
-        } else if self.samples[2].time == self.samples[1].time && dt > self.window / 2_u64 {
-            // We've passed half the window without finding a new sample
-            // so take a 3rd choice from the last half of the window
-            self.samples[2] = sample;
-        }
-    }
-
-    /// Check if new measurement updates the 1st, 2nd or 3rd choice max.
-    pub fn update_max(&mut self, time: u64, value: u64) {
-        if time < self.samples[2].time {
-            // Time should be monotonically increasing.
-            return;
-        }
-
-        let sample = MinMaxSample { time, value };
-
-        if self.samples[0].value == 0  // uninitialized
+    if !self.is_initialized  // uninitialized
             || sample.value >= self.samples[0].value // found new max?
             || sample.time.saturating_sub(self.samples[2].time) > self.window
-        // nothing left in window?
-        {
-            self.reset(sample); // forget earlier samples
-            return;
-        }
-
-        if sample.value >= self.samples[1].value {
-            self.samples[2] = sample;
-            self.samples[1] = sample;
-        } else if sample.value >= self.samples[2].value {
-            self.samples[2] = sample;
-        }
-
-        self.subwin_update(sample);
+    // nothing left in window?
+    {
+      self.reset(sample); // forget earlier samples
+      return;
     }
 
-    /// Check if new measurement updates the 1st, 2nd or 3rd choice min.
-    pub fn update_min(&mut self, time: u64, value: u64) {
-        if time < self.samples[2].time {
-            // Time should be monotonically increasing.
-            return;
-        }
+    if sample.value >= self.samples[1].value {
+      self.samples[2] = sample;
+      self.samples[1] = sample;
+    } else if sample.value >= self.samples[2].value {
+      self.samples[2] = sample;
+    }
 
-        let sample = MinMaxSample { time, value };
+    self.subwin_update(sample);
+  }
 
-        if self.samples[0].value == 0  // uninitialised
+  /// Check if new measurement updates the 1st, 2nd or 3rd choice min.
+  pub fn update_min(&mut self, time: u64, value: u64) {
+    if time < self.samples[2].time {
+      // Time should be monotonically increasing.
+      return;
+    }
+
+    let sample = MinMaxSample { time, value };
+
+    if !self.is_initialized  // uninitialised
             || sample.value <= self.samples[0].value // found new min?
             || sample.time.saturating_sub(self.samples[2].time) > self.window
-        // nothing left in window?
-        {
-            self.reset(sample); // forget earlier samples
-            return;
-        }
-
-        if sample.value <= self.samples[1].value {
-            self.samples[2] = sample;
-            self.samples[1] = sample;
-        } else if sample.value <= self.samples[2].value {
-            self.samples[2] = sample;
-        }
-
-        self.subwin_update(sample);
+    // nothing left in window?
+    {
+      self.reset(sample); // forget earlier samples
+      return;
     }
 
-    /// Get the min/max value.
-    pub fn get(&self) -> u64 {
-        self.samples[0].value
+    if sample.value <= self.samples[1].value {
+      self.samples[2] = sample;
+      self.samples[1] = sample;
+    } else if sample.value <= self.samples[2].value {
+      self.samples[2] = sample;
     }
+
+    self.subwin_update(sample);
+  }
+
+  /// Get the min/max value.
+  pub fn get(&self) -> u64 {
+    self.samples[0].value
+  }
 }
 
 impl Default for MinMax {
-    fn default() -> Self {
-        Self {
-            // The default window for BBR is 10 round trips
-            window: 10,
-            samples: [Default::default(); 3],
-        }
+  fn default() -> Self {
+    Self {
+      // The default window for BBR is 10 round trips
+      window: 10,
+      samples: [Default::default(); 3],
+      is_initialized: false,
     }
+  }
 }
 
 #[cfg(test)]
 mod test {
-    use super::*;
+  use super::*;
 
-    #[test]
-    fn minmax_update_max() {
-        let mut min_max = MinMax::new(15);
-        let round: u64 = 20;
+  #[test]
+  fn zero_is_a_valid_minimum() {
+    let mut filter = MinMax::new(10);
+    filter.update_min(1, 0);
+    filter.update_min(2, 4);
+    assert_eq!(filter.get(), 0);
+    filter.update_min(13, 4);
+    assert_eq!(filter.get(), 4);
+  }
 
-        min_max.set_window(10);
-        assert_eq!(min_max.window, 10);
+  #[test]
+  fn minmax_update_max() {
+    let mut min_max = MinMax::new(15);
+    let round: u64 = 20;
 
-        // Uninitialised.
-        min_max.update_max(1, 200);
-        assert_eq!(min_max.get(), 200);
-        // Nothing left in window.
-        min_max.update_max(round, 120);
-        assert_eq!(min_max.get(), 120);
-        // Found new max.
-        min_max.update_max(round + 1, 150);
-        assert_eq!(min_max.get(), 150);
-        // Validate sample: time should be increasing.
-        min_max.update_max(round, 180);
-        assert_eq!(min_max.get(), 150);
-        // Duration is in (0, window/4], do nothing.
-        min_max.update_max(round + 2, 120);
-        assert_eq!(min_max.get(), 150);
-        // Duration is in (window/4, window/2), update sample 1 and sample 2.
-        min_max.update_max(round + 4, 110);
-        assert_eq!(min_max.get(), 150);
-        // Duration between sample and sample 0 and sample 1 are both larger than window.
-        min_max.update_max(round + 8, 100);
-        assert_eq!(min_max.get(), 150);
-        // Update sample 3.
-        min_max.update_max(round + 9, 105);
-        assert_eq!(min_max.get(), 150);
-        assert_eq!(min_max.samples[1].value, 110);
-        assert_eq!(min_max.samples[2].value, 105);
-        min_max.update_max(round + 15, 90);
-        assert_eq!(min_max.get(), 105);
-        // Merge and update sample 2 and sample 3.
-        min_max.update_max(round + 17, 95);
-        assert_eq!(min_max.get(), 105);
-        assert_eq!(min_max.samples[1].value, 95);
-        assert_eq!(min_max.samples[2].value, 95);
-    }
+    min_max.set_window(10);
+    assert_eq!(min_max.window, 10);
 
-    #[test]
-    fn minmax_update_min() {
-        let mut min_max = MinMax::default();
-        assert_eq!(min_max.window, 10);
+    // Uninitialised.
+    min_max.update_max(1, 200);
+    assert_eq!(min_max.get(), 200);
+    // Nothing left in window.
+    min_max.update_max(round, 120);
+    assert_eq!(min_max.get(), 120);
+    // Found new max.
+    min_max.update_max(round + 1, 150);
+    assert_eq!(min_max.get(), 150);
+    // Validate sample: time should be increasing.
+    min_max.update_max(round, 180);
+    assert_eq!(min_max.get(), 150);
+    // Duration is in (0, window/4], do nothing.
+    min_max.update_max(round + 2, 120);
+    assert_eq!(min_max.get(), 150);
+    // Duration is in (window/4, window/2), update sample 1 and sample 2.
+    min_max.update_max(round + 4, 110);
+    assert_eq!(min_max.get(), 150);
+    // Duration between sample and sample 0 and sample 1 are both larger than window.
+    min_max.update_max(round + 8, 100);
+    assert_eq!(min_max.get(), 150);
+    // Update sample 3.
+    min_max.update_max(round + 9, 105);
+    assert_eq!(min_max.get(), 150);
+    assert_eq!(min_max.samples[1].value, 110);
+    assert_eq!(min_max.samples[2].value, 105);
+    min_max.update_max(round + 15, 90);
+    assert_eq!(min_max.get(), 105);
+    // Merge and update sample 2 and sample 3.
+    min_max.update_max(round + 17, 95);
+    assert_eq!(min_max.get(), 105);
+    assert_eq!(min_max.samples[1].value, 95);
+    assert_eq!(min_max.samples[2].value, 95);
+  }
 
-        let round: u64 = 20;
-        // Uninitialised.
-        min_max.update_min(1, 100);
-        assert_eq!(min_max.get(), 100);
-        // Nothing left in window.
-        min_max.update_min(round, 120);
-        assert_eq!(min_max.get(), 120);
-        // Found new min.
-        min_max.update_min(round + 1, 110);
-        assert_eq!(min_max.get(), 110);
-        // Validate sample: time should be increasing.
-        min_max.update_min(round, 90);
-        assert_eq!(min_max.get(), 110);
-        // Update sample 2 and sample 3.
-        min_max.update_min(round + 4, 120);
-        assert_eq!(min_max.get(), 110);
-        min_max.update_min(round + 8, 115);
-        assert_eq!(min_max.samples[1].value, 115);
-        min_max.update_min(round + 9, 120);
-        assert_eq!(min_max.samples[2].value, 120);
-        min_max.update_min(round + 10, 118);
-        assert_eq!(min_max.samples[2].value, 118);
-    }
+  #[test]
+  fn minmax_update_min() {
+    let mut min_max = MinMax::default();
+    assert_eq!(min_max.window, 10);
+
+    let round: u64 = 20;
+    // Uninitialised.
+    min_max.update_min(1, 100);
+    assert_eq!(min_max.get(), 100);
+    // Nothing left in window.
+    min_max.update_min(round, 120);
+    assert_eq!(min_max.get(), 120);
+    // Found new min.
+    min_max.update_min(round + 1, 110);
+    assert_eq!(min_max.get(), 110);
+    // Validate sample: time should be increasing.
+    min_max.update_min(round, 90);
+    assert_eq!(min_max.get(), 110);
+    // Update sample 2 and sample 3.
+    min_max.update_min(round + 4, 120);
+    assert_eq!(min_max.get(), 110);
+    min_max.update_min(round + 8, 115);
+    assert_eq!(min_max.samples[1].value, 115);
+    min_max.update_min(round + 9, 120);
+    assert_eq!(min_max.samples[2].value, 120);
+    min_max.update_min(round + 10, 118);
+    assert_eq!(min_max.samples[2].value, 118);
+  }
 }

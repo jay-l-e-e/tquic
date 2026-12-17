@@ -1,0 +1,925 @@
+use std::io;
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use mio::net::UdpSocket;
+
+use crate::EcnCodepoint;
+
+#[cfg(any(
+  target_os = "linux",
+  target_os = "android",
+  target_vendor = "apple"
+))]
+mod platform {
+  use std::io;
+  use std::mem;
+  use std::net::Ipv4Addr;
+  use std::net::Ipv6Addr;
+  use std::net::SocketAddr;
+  use std::net::SocketAddrV4;
+  use std::net::SocketAddrV6;
+  use std::os::fd::AsRawFd;
+  use std::ptr;
+
+  use mio::net::UdpSocket;
+
+  use crate::EcnCodepoint;
+
+  use crate::constants::socket::*;
+
+  #[repr(align(8))]
+  struct ControlBuffer([u8; CONTROL_BUFFER_LENGTH]);
+
+  pub(super) struct Receiver;
+
+  fn read_option(
+    socket: &UdpSocket,
+    level: libc::c_int,
+    name: libc::c_int,
+  ) -> io::Result<libc::c_int> {
+    let mut value: libc::c_int = 0;
+    let mut length = mem::size_of::<libc::c_int>() as libc::socklen_t;
+    let result = unsafe {
+      libc::getsockopt(
+        socket.as_raw_fd(),
+        level,
+        name,
+        (&mut value as *mut libc::c_int).cast(),
+        &mut length,
+      )
+    };
+    if result != 0 {
+      return Err(io::Error::last_os_error());
+    }
+    Ok(value)
+  }
+
+  fn read_socket_address(
+    storage: &libc::sockaddr_storage,
+  ) -> io::Result<SocketAddr> {
+    match libc::c_int::from(storage.ss_family) {
+      libc::AF_INET => {
+        let address = unsafe {
+          &*(storage as *const libc::sockaddr_storage)
+            .cast::<libc::sockaddr_in>()
+        };
+        Ok(SocketAddr::V4(SocketAddrV4::new(
+          Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr)),
+          u16::from_be(address.sin_port),
+        )))
+      }
+      libc::AF_INET6 => {
+        let address = unsafe {
+          &*(storage as *const libc::sockaddr_storage)
+            .cast::<libc::sockaddr_in6>()
+        };
+        Ok(SocketAddr::V6(SocketAddrV6::new(
+          Ipv6Addr::from(address.sin6_addr.s6_addr),
+          u16::from_be(address.sin6_port),
+          address.sin6_flowinfo,
+          address.sin6_scope_id,
+        )))
+      }
+      _ => Err(io::Error::from(io::ErrorKind::InvalidData)),
+    }
+  }
+
+  pub(super) fn read_ecn_codepoint(message: &libc::msghdr) -> EcnCodepoint {
+    if message.msg_controllen == 0 || message.msg_flags & libc::MSG_CTRUNC != 0
+    {
+      return EcnCodepoint::NotEct;
+    }
+
+    let octet_length =
+      unsafe { libc::CMSG_LEN(mem::size_of::<u8>() as libc::c_uint) };
+    let integer_length =
+      unsafe { libc::CMSG_LEN(mem::size_of::<libc::c_int>() as libc::c_uint) };
+    let mut header = unsafe { libc::CMSG_FIRSTHDR(message) };
+    while !header.is_null() {
+      let control = unsafe { &*header };
+      let offset =
+        (header as usize).saturating_sub(message.msg_control as usize);
+      let length = control.cmsg_len as usize;
+      if length < mem::size_of::<libc::cmsghdr>()
+        || length > (message.msg_controllen as usize).saturating_sub(offset)
+      {
+        return EcnCodepoint::NotEct;
+      }
+      let data = unsafe { libc::CMSG_DATA(header) };
+      if control.cmsg_level == libc::IPPROTO_IP
+        && control.cmsg_type == TOS_CONTROL_TYPE
+        && control.cmsg_len >= octet_length as _
+      {
+        return EcnCodepoint::from(unsafe { *data });
+      }
+      if control.cmsg_level == libc::IPPROTO_IPV6
+        && control.cmsg_type == libc::IPV6_TCLASS
+        && control.cmsg_len >= integer_length as _
+      {
+        let traffic_class =
+          unsafe { ptr::read_unaligned(data.cast::<libc::c_int>()) };
+        return EcnCodepoint::from(traffic_class as u8);
+      }
+      if control.cmsg_level == libc::IPPROTO_IPV6
+        && control.cmsg_type == libc::IPV6_TCLASS
+        && control.cmsg_len >= octet_length as _
+      {
+        return EcnCodepoint::from(unsafe { *data });
+      }
+      header = unsafe { libc::CMSG_NXTHDR(message, header) };
+    }
+    EcnCodepoint::NotEct
+  }
+
+  fn update_option(
+    socket: &UdpSocket,
+    level: libc::c_int,
+    name: libc::c_int,
+    value: libc::c_int,
+  ) -> io::Result<()> {
+    let result = unsafe {
+      libc::setsockopt(
+        socket.as_raw_fd(),
+        level,
+        name,
+        (&value as *const libc::c_int).cast(),
+        mem::size_of::<libc::c_int>() as libc::socklen_t,
+      )
+    };
+    if result != 0 {
+      return Err(io::Error::last_os_error());
+    }
+    Ok(())
+  }
+
+  pub(super) fn create_receiver(socket: &UdpSocket) -> io::Result<Receiver> {
+    if socket.local_addr()?.is_ipv6() {
+      update_option(socket, libc::IPPROTO_IPV6, libc::IPV6_RECVTCLASS, 1)?;
+      if cfg!(target_vendor = "apple")
+        || read_option(socket, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY)? != 0
+      {
+        return Ok(Receiver);
+      }
+    }
+    update_option(socket, libc::IPPROTO_IP, libc::IP_RECVTOS, 1)?;
+    Ok(Receiver)
+  }
+
+  pub(super) fn receive_from(
+    _receiver: &Receiver,
+    socket: &UdpSocket,
+    buffer: &mut [u8],
+  ) -> io::Result<(usize, SocketAddr, EcnCodepoint)> {
+    socket.try_io(|| {
+      let mut storage: libc::sockaddr_storage = unsafe { mem::zeroed() };
+      let mut data = libc::iovec {
+        iov_base: buffer.as_mut_ptr().cast(),
+        iov_len: buffer.len(),
+      };
+      let mut control = ControlBuffer([0; CONTROL_BUFFER_LENGTH]);
+      let mut message: libc::msghdr = unsafe { mem::zeroed() };
+      message.msg_name = (&mut storage as *mut libc::sockaddr_storage).cast();
+      message.msg_namelen =
+        mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+      message.msg_iov = &mut data;
+      message.msg_iovlen = 1;
+      message.msg_control = control.0.as_mut_ptr().cast();
+      message.msg_controllen = CONTROL_BUFFER_LENGTH as _;
+      let read_length =
+        unsafe { libc::recvmsg(socket.as_raw_fd(), &mut message, 0) };
+      if read_length < 0 {
+        return Err(io::Error::last_os_error());
+      }
+      if message.msg_flags & libc::MSG_TRUNC != 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+      }
+      Ok((
+        read_length as usize,
+        read_socket_address(&storage)?,
+        read_ecn_codepoint(&message),
+      ))
+    })
+  }
+}
+
+#[cfg(windows)]
+mod platform {
+  use std::io;
+  use std::mem;
+  use std::net::Ipv4Addr;
+  use std::net::Ipv6Addr;
+  use std::net::SocketAddr;
+  use std::net::SocketAddrV4;
+  use std::net::SocketAddrV6;
+  use std::os::windows::io::AsRawSocket;
+  use std::ptr;
+
+  use mio::net::UdpSocket;
+  use winapi::ctypes::c_int;
+  use winapi::shared::guiddef::GUID;
+  use winapi::shared::minwindef::DWORD;
+  use winapi::shared::minwindef::ULONG;
+  use winapi::shared::ws2def::AF_INET;
+  use winapi::shared::ws2def::AF_INET6;
+  use winapi::shared::ws2def::IPPROTO_IP;
+  use winapi::shared::ws2def::IPPROTO_IPV6;
+  use winapi::shared::ws2def::SIO_GET_EXTENSION_FUNCTION_POINTER;
+  use winapi::shared::ws2def::SOCKADDR;
+  use winapi::shared::ws2def::SOCKADDR_IN;
+  use winapi::shared::ws2def::SOCKADDR_STORAGE;
+  use winapi::shared::ws2def::WSABUF;
+  use winapi::shared::ws2def::WSACMSGHDR;
+  use winapi::shared::ws2def::WSAMSG;
+  use winapi::shared::ws2ipdef::IPV6_V6ONLY;
+  use winapi::shared::ws2ipdef::SOCKADDR_IN6_LH;
+  use winapi::um::mswsock::LPFN_WSARECVMSG;
+  use winapi::um::mswsock::WSAID_WSARECVMSG;
+  use winapi::um::winsock2::SOCKET;
+  use winapi::um::winsock2::SOCKET_ERROR;
+  use winapi::um::winsock2::WSAGetLastError;
+  use winapi::um::winsock2::WSAIoctl;
+  use winapi::um::winsock2::getsockopt;
+  use winapi::um::winsock2::setsockopt;
+
+  use crate::EcnCodepoint;
+
+  pub(super) use crate::constants::winsock::*;
+
+  pub(super) struct Receiver {
+    receive_message: LPFN_WSARECVMSG,
+  }
+
+  fn read_last_error() -> io::Error {
+    io::Error::from_raw_os_error(unsafe { WSAGetLastError() })
+  }
+
+  fn read_raw_socket(socket: &UdpSocket) -> SOCKET {
+    socket.as_raw_socket() as SOCKET
+  }
+
+  fn read_option(
+    socket: &UdpSocket,
+    level: c_int,
+    name: c_int,
+  ) -> io::Result<c_int> {
+    let mut value: c_int = 0;
+    let mut length = mem::size_of::<c_int>() as c_int;
+    let result = unsafe {
+      getsockopt(
+        read_raw_socket(socket),
+        level,
+        name,
+        (&mut value as *mut c_int).cast(),
+        &mut length,
+      )
+    };
+    if result == SOCKET_ERROR {
+      return Err(read_last_error());
+    }
+    Ok(value)
+  }
+
+  fn read_receive_message(socket: &UdpSocket) -> io::Result<LPFN_WSARECVMSG> {
+    let mut message_code = WSAID_WSARECVMSG;
+    let mut receive_message: LPFN_WSARECVMSG = None;
+    let mut length: DWORD = 0;
+    let result = unsafe {
+      WSAIoctl(
+        read_raw_socket(socket),
+        SIO_GET_EXTENSION_FUNCTION_POINTER,
+        (&mut message_code as *mut GUID).cast(),
+        mem::size_of::<GUID>() as DWORD,
+        (&mut receive_message as *mut LPFN_WSARECVMSG).cast(),
+        mem::size_of::<LPFN_WSARECVMSG>() as DWORD,
+        &mut length,
+        ptr::null_mut(),
+        None,
+      )
+    };
+    if result == SOCKET_ERROR || receive_message.is_none() {
+      return Err(read_last_error());
+    }
+    Ok(receive_message)
+  }
+
+  fn read_socket_address(storage: &SOCKADDR_STORAGE) -> io::Result<SocketAddr> {
+    match c_int::from(storage.ss_family) {
+      AF_INET => {
+        let address = unsafe {
+          &*(storage as *const SOCKADDR_STORAGE).cast::<SOCKADDR_IN>()
+        };
+        Ok(SocketAddr::V4(SocketAddrV4::new(
+          Ipv4Addr::from(u32::from_be(unsafe {
+            *address.sin_addr.S_un.S_addr()
+          })),
+          u16::from_be(address.sin_port),
+        )))
+      }
+      AF_INET6 => {
+        let address = unsafe {
+          &*(storage as *const SOCKADDR_STORAGE).cast::<SOCKADDR_IN6_LH>()
+        };
+        Ok(SocketAddr::V6(SocketAddrV6::new(
+          Ipv6Addr::from(unsafe { *address.sin6_addr.u.Byte() }),
+          u16::from_be(address.sin6_port),
+          address.sin6_flowinfo,
+          unsafe { *address.u.sin6_scope_id() },
+        )))
+      }
+      _ => Err(io::Error::from(io::ErrorKind::InvalidData)),
+    }
+  }
+
+  pub(super) fn read_ecn_codepoint(message: &WSAMSG) -> EcnCodepoint {
+    let control_length = message.Control.len as usize;
+    if message.Control.buf.is_null()
+      || message.dwFlags & winapi::shared::ws2def::MSG_CTRUNC != 0
+      || control_length > CONTROL_BUFFER_LENGTH
+    {
+      return EcnCodepoint::NotEct;
+    }
+    let header_length = mem::size_of::<WSACMSGHDR>();
+    let data_offset = align_control_data(header_length);
+    let mut offset = 0;
+    while offset + header_length <= control_length {
+      let header = unsafe {
+        ptr::read_unaligned(
+          message.Control.buf.add(offset).cast::<WSACMSGHDR>(),
+        )
+      };
+      if header.cmsg_len < data_offset
+        || header.cmsg_len > control_length - offset
+      {
+        break;
+      }
+      let is_ecn = (header.cmsg_level == IPPROTO_IPV6 as c_int
+        && header.cmsg_type == IPV6_ECN)
+        || (header.cmsg_level == IPPROTO_IP && header.cmsg_type == IP_ECN);
+      if is_ecn && header.cmsg_len >= data_offset + mem::size_of::<c_int>() {
+        let ecn = unsafe {
+          ptr::read_unaligned(
+            message
+              .Control
+              .buf
+              .add(offset + data_offset)
+              .cast::<c_int>(),
+          )
+        };
+        return EcnCodepoint::from(ecn as u8);
+      }
+      let next_offset = offset + align_control_header(header.cmsg_len);
+      if next_offset <= offset {
+        break;
+      }
+      offset = next_offset;
+    }
+    EcnCodepoint::NotEct
+  }
+
+  fn update_option(
+    socket: &UdpSocket,
+    level: c_int,
+    name: c_int,
+    value: c_int,
+  ) -> io::Result<()> {
+    let result = unsafe {
+      setsockopt(
+        read_raw_socket(socket),
+        level,
+        name,
+        (&value as *const c_int).cast(),
+        mem::size_of::<c_int>() as c_int,
+      )
+    };
+    if result == SOCKET_ERROR {
+      return Err(read_last_error());
+    }
+    Ok(())
+  }
+
+  pub(super) fn create_receiver(socket: &UdpSocket) -> io::Result<Receiver> {
+    let mut v6_only = 0;
+    if let SocketAddr::V6(address) = socket.local_addr()?
+      && address.ip().to_ipv4_mapped().is_none()
+    {
+      update_option(socket, IPPROTO_IPV6 as c_int, IPV6_RECVECN, 1)?;
+      v6_only = if address.ip().is_unspecified() {
+        read_option(socket, IPPROTO_IPV6 as c_int, IPV6_V6ONLY)?
+      } else {
+        1
+      };
+    }
+    if v6_only == 0 {
+      update_option(socket, IPPROTO_IP, IP_RECVECN, 1)?;
+    }
+    Ok(Receiver {
+      receive_message: read_receive_message(socket)?,
+    })
+  }
+
+  pub(super) fn receive_from(
+    receiver: &Receiver,
+    socket: &UdpSocket,
+    buffer: &mut [u8],
+  ) -> io::Result<(usize, SocketAddr, EcnCodepoint)> {
+    let receive_message = receiver
+      .receive_message
+      .ok_or_else(|| io::Error::from(io::ErrorKind::Unsupported))?;
+    socket.try_io(|| {
+      let mut storage: SOCKADDR_STORAGE = unsafe { mem::zeroed() };
+      let mut data = WSABUF {
+        len: ULONG::try_from(buffer.len())
+          .map_err(|_| io::ErrorKind::InvalidInput)?,
+        buf: buffer.as_mut_ptr().cast(),
+      };
+      let mut control =
+        [0_usize; CONTROL_BUFFER_LENGTH / mem::size_of::<usize>()];
+      let mut message = WSAMSG {
+        name: (&mut storage as *mut SOCKADDR_STORAGE).cast::<SOCKADDR>(),
+        namelen: mem::size_of::<SOCKADDR_STORAGE>() as c_int,
+        lpBuffers: &mut data,
+        dwBufferCount: 1,
+        Control: WSABUF {
+          len: CONTROL_BUFFER_LENGTH as ULONG,
+          buf: control.as_mut_ptr().cast(),
+        },
+        dwFlags: 0,
+      };
+      let mut read_length: DWORD = 0;
+      let result = unsafe {
+        receive_message(
+          read_raw_socket(socket),
+          &mut message,
+          &mut read_length,
+          ptr::null_mut(),
+          None,
+        )
+      };
+      if result == SOCKET_ERROR {
+        return Err(super::normalize_datagram_error(read_last_error()));
+      }
+      if message.dwFlags & winapi::shared::ws2def::MSG_TRUNC != 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+      }
+      Ok((
+        read_length as usize,
+        read_socket_address(&storage)?,
+        read_ecn_codepoint(&message),
+      ))
+    })
+  }
+}
+
+#[cfg(not(any(
+  windows,
+  target_os = "linux",
+  target_os = "android",
+  target_vendor = "apple"
+)))]
+mod platform {
+  use std::io;
+  use std::net::SocketAddr;
+
+  use mio::net::UdpSocket;
+
+  use crate::EcnCodepoint;
+
+  pub(super) struct Receiver;
+
+  pub(super) fn create_receiver(_socket: &UdpSocket) -> io::Result<Receiver> {
+    Ok(Receiver)
+  }
+
+  pub(super) fn receive_from(
+    _receiver: &Receiver,
+    socket: &UdpSocket,
+    buffer: &mut [u8],
+  ) -> io::Result<(usize, SocketAddr, EcnCodepoint)> {
+    super::receive_unmarked(socket, buffer)
+  }
+}
+
+fn normalize_datagram_error(error: io::Error) -> io::Error {
+  #[cfg(windows)]
+  if error.raw_os_error() == Some(winapi::um::winsock2::WSAEMSGSIZE) {
+    return io::ErrorKind::InvalidData.into();
+  }
+  error
+}
+
+fn receive_unmarked(
+  socket: &UdpSocket,
+  buffer: &mut [u8],
+) -> io::Result<(usize, SocketAddr, EcnCodepoint)> {
+  let (length, address) = if buffer.len() >= usize::from(u16::MAX) {
+    socket.recv_from(buffer).map_err(normalize_datagram_error)?
+  } else {
+    let mut temporary = vec![0; buffer.len() + 1];
+    let (length, address) = socket
+      .recv_from(&mut temporary)
+      .map_err(normalize_datagram_error)?;
+    if length > buffer.len() {
+      return Err(io::ErrorKind::InvalidData.into());
+    }
+    buffer[..length].copy_from_slice(&temporary[..length]);
+    (length, address)
+  };
+  Ok((length, address, EcnCodepoint::NotEct))
+}
+
+pub struct EcnSocket {
+  pub(crate) udp_socket: Arc<UdpSocket>,
+  receiver: Option<platform::Receiver>,
+}
+
+impl EcnSocket {
+  pub fn create(udp_socket: Arc<UdpSocket>) -> Self {
+    let receiver = platform::create_receiver(&udp_socket).ok();
+    Self {
+      udp_socket,
+      receiver,
+    }
+  }
+
+  pub fn socket(&self) -> &UdpSocket {
+    &self.udp_socket
+  }
+
+  pub fn deregister(&mut self, registry: &mio::Registry) -> io::Result<()> {
+    let socket = Arc::get_mut(&mut self.udp_socket)
+      .ok_or_else(|| io::Error::other("shared socket"))?;
+    registry.deregister(socket)
+  }
+
+  pub fn receive_from(
+    &self,
+    buffer: &mut [u8],
+  ) -> io::Result<(usize, SocketAddr, EcnCodepoint)> {
+    if let Some(receiver) = &self.receiver {
+      return platform::receive_from(receiver, &self.udp_socket, buffer);
+    }
+    receive_unmarked(&self.udp_socket, buffer)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::net::IpAddr;
+  use std::net::Ipv4Addr;
+  use std::net::Ipv6Addr;
+  use std::thread;
+  use std::time::Instant;
+
+  use super::*;
+
+  use crate::constants::socket_tests::*;
+
+  #[test]
+  fn truncated_datagrams_are_discarded() -> io::Result<()> {
+    let sender = std::net::UdpSocket::bind("127.0.0.1:0")?;
+    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0".parse().unwrap())?);
+    let destination = socket.local_addr()?;
+    let mut receiver = EcnSocket::create(socket);
+    for _ in 0..2 {
+      sender.send_to(b"too long", destination)?;
+      let deadline = Instant::now() + std::time::Duration::from_secs(2);
+      loop {
+        let error = receiver.receive_from(&mut [0; 2]).unwrap_err();
+        if error.kind() != io::ErrorKind::WouldBlock {
+          assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+          break;
+        }
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+      }
+      receiver.receiver = None;
+    }
+    Ok(())
+  }
+
+  #[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple"
+  ))]
+  fn send_marked(
+    sender: &std::net::UdpSocket,
+    destination: SocketAddr,
+    payload: &[u8],
+    traffic_class: u8,
+  ) {
+    use std::os::fd::AsRawFd;
+
+    let value = libc::c_int::from(traffic_class);
+    let (level, name) = if destination.is_ipv4() {
+      (libc::IPPROTO_IP, libc::IP_TOS)
+    } else {
+      (libc::IPPROTO_IPV6, libc::IPV6_TCLASS)
+    };
+    let result = unsafe {
+      libc::setsockopt(
+        sender.as_raw_fd(),
+        level,
+        name,
+        (&value as *const libc::c_int).cast(),
+        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+      )
+    };
+    assert_eq!(result, 0, "{}", io::Error::last_os_error());
+    sender.send_to(payload, destination).unwrap();
+  }
+
+  #[cfg(windows)]
+  fn create_ecn_control(
+    control: &mut [usize],
+    level: winapi::ctypes::c_int,
+    name: winapi::ctypes::c_int,
+    value: winapi::ctypes::c_int,
+  ) -> winapi::shared::ws2def::WSABUF {
+    use std::mem;
+    use std::ptr;
+
+    use winapi::ctypes::c_int;
+    use winapi::shared::minwindef::ULONG;
+    use winapi::shared::ws2def::WSABUF;
+    use winapi::shared::ws2def::WSACMSGHDR;
+
+    let data_offset =
+      platform::align_control_data(mem::size_of::<WSACMSGHDR>());
+    let control_pointer = control.as_mut_ptr().cast::<u8>();
+    unsafe {
+      ptr::write_unaligned(
+        control_pointer.cast::<WSACMSGHDR>(),
+        WSACMSGHDR {
+          cmsg_len: data_offset + mem::size_of::<c_int>(),
+          cmsg_level: level,
+          cmsg_type: name,
+        },
+      );
+      ptr::write_unaligned(
+        control_pointer.add(data_offset).cast::<c_int>(),
+        value,
+      );
+    }
+    WSABUF {
+      len: platform::CONTROL_BUFFER_LENGTH as ULONG,
+      buf: control_pointer.cast(),
+    }
+  }
+
+  #[cfg(windows)]
+  fn send_marked(
+    sender: &std::net::UdpSocket,
+    destination: SocketAddr,
+    payload: &[u8],
+    traffic_class: u8,
+  ) {
+    use std::mem;
+    use std::os::windows::io::AsRawSocket;
+    use std::ptr;
+
+    use winapi::ctypes::c_int;
+    use winapi::shared::minwindef::DWORD;
+    use winapi::shared::minwindef::ULONG;
+    use winapi::shared::ws2def::AF_INET;
+    use winapi::shared::ws2def::AF_INET6;
+    use winapi::shared::ws2def::IPPROTO_IP;
+    use winapi::shared::ws2def::IPPROTO_IPV6;
+    use winapi::shared::ws2def::SOCKADDR;
+    use winapi::shared::ws2def::SOCKADDR_IN;
+    use winapi::shared::ws2def::SOCKADDR_STORAGE;
+    use winapi::shared::ws2def::WSABUF;
+    use winapi::shared::ws2def::WSAMSG;
+    use winapi::shared::ws2ipdef::SOCKADDR_IN6_LH;
+    use winapi::um::winsock2::SOCKET;
+    use winapi::um::winsock2::WSAGetLastError;
+    use winapi::um::winsock2::WSASendMsg;
+
+    let mut storage: SOCKADDR_STORAGE = unsafe { mem::zeroed() };
+    let (address_length, level, name) = match destination {
+      SocketAddr::V4(destination) => {
+        let address = unsafe {
+          &mut *(&mut storage as *mut SOCKADDR_STORAGE).cast::<SOCKADDR_IN>()
+        };
+        address.sin_family = AF_INET as u16;
+        address.sin_port = destination.port().to_be();
+        unsafe {
+          *address.sin_addr.S_un.S_addr_mut() =
+            u32::from(*destination.ip()).to_be();
+        }
+        (mem::size_of::<SOCKADDR_IN>(), IPPROTO_IP, platform::IP_ECN)
+      }
+      SocketAddr::V6(destination) => {
+        let address = unsafe {
+          &mut *(&mut storage as *mut SOCKADDR_STORAGE)
+            .cast::<SOCKADDR_IN6_LH>()
+        };
+        address.sin6_family = AF_INET6 as u16;
+        address.sin6_port = destination.port().to_be();
+        unsafe {
+          *address.sin6_addr.u.Byte_mut() = destination.ip().octets();
+        }
+        (
+          mem::size_of::<SOCKADDR_IN6_LH>(),
+          IPPROTO_IPV6 as c_int,
+          platform::IPV6_ECN,
+        )
+      }
+    };
+    let mut control =
+      [0_usize; platform::CONTROL_BUFFER_LENGTH / mem::size_of::<usize>()];
+    let mut data = WSABUF {
+      len: payload.len() as ULONG,
+      buf: payload.as_ptr().cast_mut().cast(),
+    };
+    let mut message = WSAMSG {
+      name: (&mut storage as *mut SOCKADDR_STORAGE).cast::<SOCKADDR>(),
+      namelen: address_length as c_int,
+      lpBuffers: &mut data,
+      dwBufferCount: 1,
+      Control: create_ecn_control(
+        &mut control,
+        level,
+        name,
+        c_int::from(traffic_class),
+      ),
+      dwFlags: 0,
+    };
+    let mut sent_length: DWORD = 0;
+    let result = unsafe {
+      WSASendMsg(
+        sender.as_raw_socket() as SOCKET,
+        &mut message,
+        0,
+        &mut sent_length,
+        ptr::null_mut(),
+        None,
+      )
+    };
+    assert_eq!(
+      result,
+      0,
+      "{}",
+      io::Error::from_raw_os_error(unsafe { WSAGetLastError() })
+    );
+  }
+
+  fn bind_pair(address: IpAddr) -> (EcnSocket, std::net::UdpSocket) {
+    let receiver =
+      std::net::UdpSocket::bind(SocketAddr::new(address, 0)).unwrap();
+    receiver.set_nonblocking(true).unwrap();
+    let receiver = EcnSocket::create(Arc::new(UdpSocket::from_std(receiver)));
+    let sender =
+      std::net::UdpSocket::bind(SocketAddr::new(address, 0)).unwrap();
+    (receiver, sender)
+  }
+
+  fn receive(receiver: &EcnSocket) -> (Vec<u8>, SocketAddr, EcnCodepoint) {
+    let mut buffer = [0; 1500];
+    let deadline = Instant::now() + RECEIVE_TIMEOUT;
+    loop {
+      match receiver.receive_from(&mut buffer) {
+        Ok((read_length, source, ecn_codepoint)) => {
+          return (buffer[..read_length].to_vec(), source, ecn_codepoint);
+        }
+        Err(error)
+          if error.kind() == io::ErrorKind::WouldBlock
+            && Instant::now() < deadline =>
+        {
+          thread::sleep(RECEIVE_RETRY_INTERVAL);
+        }
+        Err(error) => panic!("{error}"),
+      }
+    }
+  }
+
+  #[test]
+  fn receive_without_ancillary_support() {
+    let (mut receiver, sender) = bind_pair(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    receiver.receiver = None;
+    sender
+      .send_to(b"data", receiver.socket().local_addr().unwrap())
+      .unwrap();
+    assert_eq!(
+      receive(&receiver),
+      (
+        b"data".to_vec(),
+        sender.local_addr().unwrap(),
+        EcnCodepoint::NotEct
+      )
+    );
+  }
+
+  #[test]
+  fn an_unmarked_datagram_reads_as_not_ect_with_its_source() {
+    let (receiver, sender) = bind_pair(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let destination = receiver.udp_socket.local_addr().unwrap();
+    let mut buffer = [0; 1500];
+
+    assert_eq!(
+      receiver.receive_from(&mut buffer).unwrap_err().kind(),
+      io::ErrorKind::WouldBlock
+    );
+    sender.send_to(b"unmarked", destination).unwrap();
+    assert_eq!(
+      receive(&receiver),
+      (
+        b"unmarked".to_vec(),
+        sender.local_addr().unwrap(),
+        EcnCodepoint::NotEct
+      )
+    );
+  }
+
+  #[cfg(any(
+    windows,
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple"
+  ))]
+  #[test]
+  fn marked_datagrams_read_with_their_ecn_codepoint_on_both_families() {
+    for address in [
+      IpAddr::V4(Ipv4Addr::LOCALHOST),
+      IpAddr::V6(Ipv6Addr::LOCALHOST),
+    ] {
+      let (receiver, sender) = bind_pair(address);
+      let destination = receiver.udp_socket.local_addr().unwrap();
+      for (traffic_class, ecn_codepoint) in SENDABLE_MARKS {
+        send_marked(&sender, destination, b"marked", traffic_class);
+        assert_eq!(
+          receive(&receiver),
+          (
+            b"marked".to_vec(),
+            sender.local_addr().unwrap(),
+            ecn_codepoint
+          ),
+          "{address} {traffic_class}"
+        );
+      }
+    }
+  }
+
+  #[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple"
+  ))]
+  #[test]
+  fn a_traffic_class_control_message_of_one_octet_reads_as_its_ecn_codepoint() {
+    use std::mem;
+
+    let mut control = [0_usize; 8];
+    let header = control.as_mut_ptr().cast::<libc::cmsghdr>();
+    let mut message: libc::msghdr = unsafe { mem::zeroed() };
+
+    message.msg_control = control.as_mut_ptr().cast();
+    message.msg_controllen =
+      unsafe { libc::CMSG_SPACE(mem::size_of::<u8>() as libc::c_uint) } as _;
+    unsafe {
+      (*header).cmsg_level = libc::IPPROTO_IPV6;
+      (*header).cmsg_type = libc::IPV6_TCLASS;
+      (*header).cmsg_len =
+        libc::CMSG_LEN(mem::size_of::<u8>() as libc::c_uint) as _;
+      *libc::CMSG_DATA(header) = 0b11;
+    }
+
+    assert_eq!(
+      platform::read_ecn_codepoint(&message),
+      EcnCodepoint::Ce,
+      "macOS has delivered IPV6_TCLASS with one octet of data, which is the traffic class itself"
+    );
+  }
+
+  #[cfg(windows)]
+  #[test]
+  fn a_ce_control_message_reads_as_ce_although_windows_lets_no_application_send_one()
+   {
+    use std::mem;
+    use std::ptr;
+
+    use winapi::ctypes::c_int;
+    use winapi::shared::ws2def::IPPROTO_IP;
+    use winapi::shared::ws2def::IPPROTO_IPV6;
+    use winapi::shared::ws2def::WSAMSG;
+
+    for (level, name) in [
+      (IPPROTO_IP, platform::IP_ECN),
+      (IPPROTO_IPV6 as c_int, platform::IPV6_ECN),
+    ] {
+      let mut control =
+        [0_usize; platform::CONTROL_BUFFER_LENGTH / mem::size_of::<usize>()];
+      let message = WSAMSG {
+        name: ptr::null_mut(),
+        namelen: 0,
+        lpBuffers: ptr::null_mut(),
+        dwBufferCount: 0,
+        Control: create_ecn_control(&mut control, level, name, 0b11),
+        dwFlags: 0,
+      };
+
+      assert_eq!(platform::read_ecn_codepoint(&message), EcnCodepoint::Ce);
+    }
+  }
+}

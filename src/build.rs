@@ -1,3 +1,3 @@
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    Ok(())
+fn main() {
+  println!(r#"cargo::rustc-check-cfg=cfg(feature, values("cbindgen"))"#);
 }

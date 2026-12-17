@@ -54,8 +54,14 @@ exclude = ["MIN_CLIENT_INITIAL_LEN", "VINT_MAX"]
 "Http3Priority" = "http3_priority_t"
 "Header" = "http3_header_t"
 "iovec" = "struct iovec"
+"IoVector" = "struct iovec"
 "sockaddr" = "struct sockaddr"
 "sockaddr_storage" = "struct sockaddr_storage"
+
+[defines]
+"unix" = "TQUIC_UNIX"
+"windows" = "_WIN32"
+"feature = qlog" = "TQUIC_HAS_QLOG"
 
 [enum]
 rename_variants = "QualifiedScreamingSnakeCase"
