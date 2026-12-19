@@ -571,6 +571,12 @@ impl InternalState {
                     return;
                 }
 
+                // The server stopped reading the request, as it may once it
+                // answers early (RFC 9114 Section 4.1). The rest of the body is
+                // dropped, and the exchange ends with the response or with a
+                // reset of the stream, as Chrome keeps reading the response.
+                Err(Http3Error::TransportError(crate::Error::StreamStopped(_))) => return,
+
                 Err(error) => {
                     exchange.fail(format!("failed to send body: {error:?}"));
 
@@ -614,6 +620,7 @@ pub struct Client {
     poll: Poll,
     events: Events,
     waker: Arc<Waker>,
+    has_opened: bool,
 }
 
 impl Client {
@@ -886,6 +893,7 @@ impl Client {
             poll,
             events: Events::with_capacity(POLL_EVENT_CAPACITY),
             waker,
+            has_opened: false,
         })
     }
 
@@ -1206,6 +1214,15 @@ impl Client {
             ));
         }
 
+        // A caller that opens the connection resolved its destination, which
+        // the URL alone does not give, so the client never resolves the URL
+        // and connects on its own for it.
+        if remote.is_none() && self.has_opened {
+            return Err(RequestFailure::Unprocessed(
+                "the connection is closed".to_string(),
+            ));
+        }
+
         self.state.borrow_mut().reset_connection();
 
         let remote = match remote {
@@ -1218,10 +1235,23 @@ impl Client {
             .map_err(|error| RequestFailure::Unprocessed(error.to_string()))
     }
 
+    /// Opens a connection to `remote` for `uri` unless a usable one is open.
+    ///
+    /// Once a client was opened, it leaves every next connection to its
+    /// caller: `start_request` fails with `RequestFailure::Unprocessed`,
+    /// without writing the request, when the connection is closed or goes
+    /// away, even when that is read only as the request starts, and the
+    /// caller opens the next connection with `open`.
     pub fn open(&mut self, uri: &Url, remote: SocketAddr) -> Result<(), RequestFailure> {
+        self.has_opened = true;
+
         self.settle_connection(uri, Some(remote))
     }
 
+    /// Starts a request on the open connection.
+    ///
+    /// A client that was never opened connects on its own to the address the
+    /// system resolver gives for `uri` when no usable connection is open.
     pub fn start_request<N, V>(
         &mut self,
         uri: &Url,
@@ -2246,6 +2276,11 @@ mod loopback_tests {
     const LAZY_ENCODER_STREAM_DELAY: Duration = Duration::from_millis(50);
     const TOO_EARLY_PATH_PREFIX: &str = "/too-early";
     const QUIC_EARLY_DATA_SIZE: u32 = u32::MAX;
+    const ANSWER_BEFORE_BODY_PATH: &str = "/answer-before-body";
+    const ANSWER_BEFORE_BODY_DELAY: Duration = Duration::from_millis(100);
+    const ANSWER_BEFORE_BODY: &[u8] = b"too large";
+    const PAYLOAD_TOO_LARGE_STATUS: u16 = 413;
+    const SERVER_CLOSE_WAIT: Duration = Duration::from_millis(300);
 
     static ANSWERED_PATHS: std::sync::LazyLock<Mutex<std::collections::HashMap<String, usize>>> =
         std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
@@ -2338,6 +2373,27 @@ mod loopback_tests {
         request: http::Request<()>,
         mut stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
     ) {
+        if request.uri().path() == ANSWER_BEFORE_BODY_PATH {
+            stream.stop_sending(h3::error::Code::H3_NO_ERROR);
+            tokio::time::sleep(ANSWER_BEFORE_BODY_DELAY).await;
+
+            let response = http::Response::builder()
+                .status(PAYLOAD_TOO_LARGE_STATUS)
+                .body(())
+                .unwrap();
+
+            if stream.send_response(response).await.is_ok()
+                && stream
+                    .send_data(Bytes::from_static(ANSWER_BEFORE_BODY))
+                    .await
+                    .is_ok()
+            {
+                let _ = stream.finish().await;
+            }
+
+            return;
+        }
+
         let mut received = 0;
 
         while let Ok(Some(chunk)) = stream.recv_data().await {
@@ -4235,6 +4291,57 @@ mod loopback_tests {
             ),
             (200, "200000".to_string()),
             "a request body is written as far as the flow control credit of its stream reaches, and the rest follows as the peer grants more; left where the first write stopped, the stream never ends and the server waits for a body its content length announced"
+        );
+    }
+
+    #[test]
+    fn a_complete_response_that_stopped_the_upload_of_its_body_is_the_answer() {
+        let loopback = serve_loopback(16 * 1024);
+        let mut client = build_trusting_client(&loopback);
+        let answer = request_loopback(
+            &mut client,
+            &loopback,
+            ANSWER_BEFORE_BODY_PATH,
+            Some(vec![b'a'; 200_000]),
+        )
+        .map(|response| (response.status, response.body))
+        .map_err(|error| error.to_string());
+
+        assert_eq!(
+            (answer, client.check_usable()),
+            (
+                Ok((PAYLOAD_TOO_LARGE_STATUS, ANSWER_BEFORE_BODY.to_vec())),
+                true
+            ),
+            "a server that answers before the request body arrived may stop it with STOP_SENDING, and RFC 9114 section 4.1 forbids discarding the complete response that follows, so the rest of the body is dropped and the response is the answer, as QuicChromiumClientStream keeps reading after its write side was reset"
+        );
+    }
+
+    #[test]
+    fn a_client_opened_toward_a_destination_never_connects_on_its_own_once_its_connection_closed() {
+        let loopback = serve_loopback_departing(1 << 20, Departure::ClosesAfterAnswering);
+        let mut client = build_trusting_client(&loopback);
+        let url = Url::parse(&format!("https://127.0.0.1:{}/", loopback.address.port())).unwrap();
+
+        client.open(&url, loopback.address).unwrap();
+
+        let answered = client
+            .start_request(&url, RequestOptions::new(HttpMethod::Get))
+            .ok()
+            .and_then(|exchange_id| drive_exchange(&mut client, exchange_id));
+
+        std::thread::sleep(SERVER_CLOSE_WAIT);
+
+        let was_usable = client.check_usable();
+        let refused = client
+            .start_request(&url, RequestOptions::new(HttpMethod::Get))
+            .map_err(|failure| matches!(failure, RequestFailure::Unprocessed(_)));
+        let is_reopened = client.open(&url, loopback.address).is_ok() && client.check_usable();
+
+        assert_eq!(
+            (answered, was_usable, refused, is_reopened),
+            (Some(200), true, Err(true), true),
+            "a client given its destination through open leaves the next connection to its caller: a request that finds the connection closed, even when the close is read only as the request starts, fails unprocessed instead of being sent on a connection the client opens itself toward an address the system resolver gives for the URL, and the caller opens the next one"
         );
     }
 

@@ -479,14 +479,12 @@ mod platform {
 
 pub(crate) struct EcnSocket {
     pub(crate) udp_socket: Arc<UdpSocket>,
-    receiver: Option<platform::Receiver>,
+    receiver: platform::Receiver,
 }
 
 impl EcnSocket {
     pub(crate) fn create(udp_socket: Arc<UdpSocket>) -> io::Result<Self> {
-        // A socket that refuses the ECN receive option still carries QUIC,
-        // and every datagram on it reads as Not-ECT.
-        let receiver = platform::create_receiver(&udp_socket).ok();
+        let receiver = platform::create_receiver(&udp_socket)?;
         Ok(EcnSocket {
             udp_socket,
             receiver,
@@ -497,13 +495,7 @@ impl EcnSocket {
         &self,
         buffer: &mut [u8],
     ) -> io::Result<(usize, SocketAddr, EcnCodepoint)> {
-        match &self.receiver {
-            Some(receiver) => platform::receive_from(receiver, &self.udp_socket, buffer),
-            None => {
-                let (read_length, address) = self.udp_socket.recv_from(buffer)?;
-                Ok((read_length, address, EcnCodepoint::NotEct))
-            }
-        }
+        platform::receive_from(&self.receiver, &self.udp_socket, buffer)
     }
 }
 

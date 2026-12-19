@@ -2282,7 +2282,7 @@ impl Connection {
 
         let mut is_close_frame_deferred = st.is_full;
         if !st.is_full {
-            match self.try_write_close_frame(out, st, path_id) {
+            match self.try_write_close_frame(out, st, pkt_type, path_id) {
                 Err(Error::Done) if !st.frames.is_empty() => is_close_frame_deferred = true,
                 result => result?,
             }
@@ -2701,6 +2701,7 @@ impl Connection {
         &mut self,
         out: &mut [u8],
         st: &mut FrameWriteStatus,
+        pkt_type: PacketType,
         path_id: usize,
     ) -> Result<()> {
         // CONNECTION_CLOSE should be sent on the active path or the last available path.
@@ -2710,18 +2711,29 @@ impl Connection {
 
         if let Some(ref e) = self.local_error {
             let reason = e.reason[..e.reason.len().min(crate::MAX_CLOSE_REASON_LEN)].to_vec();
-            let frame = if e.is_app {
-                Frame::ApplicationClose {
-                    error_code: e.error_code,
-                    reason,
-                }
-            } else {
-                Frame::ConnectionClose {
-                    error_code: e.error_code,
-                    frame_type: 0,
-                    reason,
-                }
-            };
+            let frame =
+                if e.is_app && matches!(pkt_type, PacketType::Initial | PacketType::Handshake) {
+                    // An application close cannot leave in Initial or Handshake
+                    // packets, so it goes there as a transport close with
+                    // APPLICATION_ERROR and without its reason, as QUICHE sends it.
+                    // See RFC 9000 Section 10.2.3.
+                    Frame::ConnectionClose {
+                        error_code: Error::ApplicationError.to_wire(),
+                        frame_type: 0,
+                        reason: Vec::new(),
+                    }
+                } else if e.is_app {
+                    Frame::ApplicationClose {
+                        error_code: e.error_code,
+                        reason,
+                    }
+                } else {
+                    Frame::ConnectionClose {
+                        error_code: e.error_code,
+                        frame_type: 0,
+                        reason,
+                    }
+                };
 
             Connection::write_frame_to_packet(frame, out, st)?;
             st.ack_eliciting = true;
@@ -5238,6 +5250,8 @@ mod tests {
 
     const FOUR_BYTE_GAP_PACKET_SPACING: u64 = 16_386;
 
+    const H3_GENERAL_PROTOCOL_ERROR: u64 = 0x101;
+
     fn receive_marked_packet(
         client: &mut Connection,
         space_id: SpaceId,
@@ -5850,6 +5864,52 @@ mod tests {
             frames[1..]
                 .iter()
                 .all(|frame| matches!(frame, Frame::Paddings { .. }))
+        );
+    }
+
+    #[test]
+    fn an_application_close_leaves_initial_and_handshake_packets_as_an_application_error_without_its_reason()
+     {
+        let mut client = create_client();
+
+        send_client_hello(&mut client);
+        client
+            .close(
+                true,
+                H3_GENERAL_PROTOCOL_ERROR,
+                b"H3_GENERAL_PROTOCOL_ERROR",
+            )
+            .unwrap();
+
+        let mut datagram = [0; 1500];
+        let (written, _) = client.send(&mut datagram).unwrap();
+        let (_, initial_frames) = open_initial_packet(&mut datagram[..written]);
+        let mut one_rtt_payload = [0; 1500];
+        let mut one_rtt_status = FrameWriteStatus::default();
+        client
+            .send_close_frames(
+                &mut one_rtt_payload,
+                1500,
+                &mut one_rtt_status,
+                PacketType::OneRTT,
+                0,
+            )
+            .unwrap();
+        let (one_rtt_frame, _) = Frame::from_bytes(
+            &mut bytes::Bytes::copy_from_slice(&one_rtt_payload[..one_rtt_status.written]),
+            PacketType::OneRTT,
+        )
+        .unwrap();
+
+        assert!(
+            matches!(
+                (&initial_frames[0], &one_rtt_frame),
+                (
+                    Frame::ConnectionClose { error_code: 0x0c, frame_type: 0, reason: initial_reason },
+                    Frame::ApplicationClose { error_code: H3_GENERAL_PROTOCOL_ERROR, reason: one_rtt_reason },
+                ) if initial_reason.is_empty() && one_rtt_reason == b"H3_GENERAL_PROTOCOL_ERROR"
+            ),
+            "RFC 9000 section 10.2.3 turns a CONNECTION_CLOSE of type 0x1d into type 0x1c with APPLICATION_ERROR and no reason phrase in Initial and Handshake packets, as QuicConnection::SendConnectionClosePacket does at those levels, and keeps it in 1-RTT packets; got {initial_frames:?} and {one_rtt_frame:?}"
         );
     }
 
