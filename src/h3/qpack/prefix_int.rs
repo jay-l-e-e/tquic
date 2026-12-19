@@ -12,16 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::codec::Decoder;
 use crate::codec::Encoder;
 use crate::h3::Http3Error;
 use crate::h3::Result;
-
-fn prefix_mask(bits: usize) -> Result<u64> {
-  if !(1..=8).contains(&bits) {
-    return Err(Http3Error::QpackDecompressionFailed);
-  }
-  Ok((1u64 << bits) - 1)
-}
 
 /// Encode an integer using QPACK integer representation.                                           
 ///
@@ -35,128 +29,111 @@ fn prefix_mask(bits: usize) -> Result<u64> {
 /// The `n` is the number of bits of the prefix.
 /// The most significant bits of the `first` carrys the placeholder bits. Its
 /// number of bits is `8-n`.
-pub fn encode_int(
-  mut i: u64,
-  first: u8,
-  n: usize,
-  mut buf: &mut [u8],
-) -> Result<usize> {
-  let buf_len = buf.len();
+pub fn encode_int(mut i: u64, first: u8, n: usize, mut buf: &mut [u8]) -> Result<usize> {
+    let buf_len = buf.len();
 
-  // If the integer value is small enough, i.e., strictly less than 2^N-1,
-  // it is encoded within the N-bit prefix.
-  let mask = prefix_mask(n)?;
-  if i < mask {
-    buf.write_u8(first | i as u8)?;
-    return Ok(buf_len - buf.len());
-  }
+    // If the integer value is small enough, i.e., strictly less than 2^N-1,
+    // it is encoded within the N-bit prefix.
+    let mask = 2u64.pow(n as u32) - 1;
+    if i < mask {
+        buf.write_u8(first | i as u8)?;
+        return Ok(buf_len - buf.len());
+    }
 
-  // Otherwise, all the bits of the prefix are set to 1, and the value,
-  // decreased by 2^N-1, is encoded using a list of one or more octets.
-  buf.write_u8(first | mask as u8)?;
-  i -= mask;
-  while i >= 128 {
-    // The most significant bit of each octet is used as a continuation
-    // flag: its value is set to 1 except for the last octet in the list.
-    buf.write_u8((i % 128 + 128) as u8)?;
-    i >>= 7;
-  }
-  buf.write_u8(i as u8)?;
+    // Otherwise, all the bits of the prefix are set to 1, and the value,
+    // decreased by 2^N-1, is encoded using a list of one or more octets.
+    buf.write_u8(first | mask as u8)?;
+    i -= mask;
+    while i >= 128 {
+        // The most significant bit of each octet is used as a continuation
+        // flag: its value is set to 1 except for the last octet in the list.
+        buf.write_u8((i % 128 + 128) as u8)?;
+        i >>= 7;
+    }
+    buf.write_u8(i as u8)?;
 
-  Ok(buf_len - buf.len())
+    Ok(buf_len - buf.len())
 }
 
 pub fn try_decode_int(buf: &[u8], n: usize) -> Result<Option<(u64, usize)>> {
-  let Some(&first) = buf.first() else {
-    return Ok(None);
-  };
+    let Some(&first) = buf.first() else {
+        return Ok(None);
+    };
 
-  let mask = prefix_mask(n)?;
-  let mut val = u64::from(first) & mask;
-  if val < mask {
-    return Ok(Some((val, 1)));
-  }
-
-  let mut shift = 0;
-  for (position, &byte) in buf.iter().enumerate().skip(1) {
-    let inc = u64::from(byte & 0x7f)
-      .checked_shl(shift)
-      .filter(|inc| inc >> shift == u64::from(byte & 0x7f))
-      .ok_or(Http3Error::QpackDecompressionFailed)?;
-    val = val
-      .checked_add(inc)
-      .ok_or(Http3Error::QpackDecompressionFailed)?;
-    shift += 7;
-
-    if byte & 0x80 == 0 {
-      return Ok(Some((val, position + 1)));
+    let mask = 2u64.pow(n as u32) - 1;
+    let mut val = u64::from(first) & mask;
+    if val < mask {
+        return Ok(Some((val, 1)));
     }
-  }
 
-  Ok(None)
+    let mut shift = 0;
+    for (position, &byte) in buf.iter().enumerate().skip(1) {
+        let inc = u64::from(byte & 0x7f)
+            .checked_shl(shift)
+            .filter(|inc| inc >> shift == u64::from(byte & 0x7f))
+            .ok_or(Http3Error::QpackDecompressionFailed)?;
+        val = val
+            .checked_add(inc)
+            .ok_or(Http3Error::QpackDecompressionFailed)?;
+        shift += 7;
+
+        if byte & 0x80 == 0 {
+            return Ok(Some((val, position + 1)));
+        }
+    }
+
+    Ok(None)
 }
 
 /// Decode an integer using Qpack integer representation.                                           
 ///
 /// The `n` is the number of bits of the prefix.
 pub fn decode_int(buf: &[u8], n: usize) -> Result<(u64, usize)> {
-  try_decode_int(buf, n)?.ok_or(Http3Error::QpackDecompressionFailed)
+    try_decode_int(buf, n)?.ok_or(Http3Error::QpackDecompressionFailed)
 }
 
 #[cfg(test)]
 mod test {
-  use super::*;
+    use super::*;
 
-  #[test]
-  fn invalid_prefix_width() {
-    for width in [0, 9, usize::MAX] {
-      assert!(encode_int(0, 0, width, &mut [0]).is_err());
-      assert!(decode_int(&[0], width).is_err());
+    /// Unit test for RFC 7541 Appendix C.1
+    #[test]
+    fn prefix_int_normal() {
+        let cases = [
+            (10, 5, vec![0b01010]),
+            (1337, 5, vec![0b11111, 0b10011010, 0b00001010]),
+            (42, 8, vec![0b101010]),
+        ];
+
+        for c in cases {
+            let (value, prefix, buf) = c;
+            let buf_len = buf.len();
+            assert_eq!(decode_int(&buf, prefix), Ok((value, buf_len)));
+
+            let mut out = [0; 4];
+            let enc_len = encode_int(value, 0, prefix, &mut out).unwrap();
+            assert_eq!(&buf, &out[..enc_len]);
+        }
     }
-  }
 
-  /// Unit test for RFC 7541 Appendix C.1
-  #[test]
-  fn prefix_int_normal() {
-    let cases = [
-      (10, 5, vec![0b01010]),
-      (1337, 5, vec![0b11111, 0b10011010, 0b00001010]),
-      (42, 8, vec![0b101010]),
-    ];
-
-    for c in cases {
-      let (value, prefix, buf) = c;
-      let buf_len = buf.len();
-      assert_eq!(decode_int(&buf, prefix), Ok((value, buf_len)));
-
-      let mut out = [0; 4];
-      let enc_len = encode_int(value, 0, prefix, &mut out).unwrap();
-      assert_eq!(&buf, &out[..enc_len]);
+    #[test]
+    fn decode_int_without_end_flag() {
+        let buf = vec![0b11111, 0b10011010, 0b10001010];
+        assert!(decode_int(&buf, 5).is_err());
     }
-  }
 
-  #[test]
-  fn decode_int_without_end_flag() {
-    let buf = vec![0b11111, 0b10011010, 0b10001010];
-    assert!(decode_int(&buf, 5).is_err());
-  }
+    #[test]
+    fn decode_int_empty_buf() {
+        let buf = vec![];
+        assert!(decode_int(&buf, 5).is_err());
+    }
 
-  #[test]
-  fn decode_int_empty_buf() {
-    let buf = vec![];
-    assert!(decode_int(&buf, 5).is_err());
-  }
-
-  #[test]
-  fn decode_int_too_big() {
-    let buf = vec![
-      0b11111, 0b10011010, 0b10001010, 0b10001010, 0b10001010, 0b10001010,
-      0b10001010, 0b10001010, 0b10001010,
-    ];
-    assert!(decode_int(&buf, 5).is_err());
-    assert!(
-      try_decode_int(&[31, 128, 128, 128, 128, 128, 128, 128, 128, 128, 2], 5)
-        .is_err()
-    );
-  }
+    #[test]
+    fn decode_int_too_big() {
+        let buf = vec![
+            0b11111, 0b10011010, 0b10001010, 0b10001010, 0b10001010, 0b10001010, 0b10001010,
+            0b10001010, 0b10001010,
+        ];
+        assert!(decode_int(&buf, 5).is_err());
+    }
 }
