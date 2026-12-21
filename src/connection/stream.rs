@@ -70,6 +70,16 @@ pub const DEFAULT_CONNECTION_WINDOW: u64 = 48 * 1024;
 // The maximum size of the receiver connection flow control window.
 pub const MAX_CONNECTION_WINDOW: u64 = 15 * 1024 * 1024;
 
+const LOGGED_STREAMS_LIMIT: usize = 5;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamActivity {
+    Pending,
+    Active,
+    Draining,
+    Zombie,
+}
+
 /// Stream manager for keeps track of streams on a QUIC Connection.
 #[derive(Default)]
 pub struct StreamMap {
@@ -428,11 +438,7 @@ impl StreamMap {
 
                 let unread_len = stream.recv.shutdown()?;
 
-                // If the stream doesn't enter terminal state, sending a `STOP_SENDING`
-                // frame to prompt closure of the stream in the opposite direction.
-                if !stream.recv.is_fin() {
-                    self.mark_stopped(stream_id, true, err);
-                }
+                self.mark_stopped(stream_id, true, err);
 
                 // Stream should not be readable if it is shutdown in the receive-side.
                 self.mark_readable(stream_id, false);
@@ -452,17 +458,17 @@ impl StreamMap {
                     return Err(Error::StreamStateError);
                 }
 
-                let (final_size, unsent) = stream.send.shutdown()?;
+                if let Some((final_size, unsent)) = stream.send.shutdown()? {
+                    // Give back some flow control credit by deducting the data that
+                    // was buffered but not actually sent before the stream send-side
+                    // was shutdown.
+                    self.send_capacity.tx_data = self.send_capacity.tx_data.saturating_sub(unsent);
 
-                // Give back some flow control credit by deducting the data that
-                // was buffered but not actually sent before the stream send-side
-                // was shutdown.
-                self.send_capacity.tx_data = self.send_capacity.tx_data.saturating_sub(unsent);
+                    // Update connection-level send capacity.
+                    self.send_capacity.update_capacity();
 
-                // Update connection-level send capacity.
-                self.send_capacity.update_capacity();
-
-                self.mark_reset(stream_id, true, err, final_size);
+                    self.mark_reset(stream_id, true, err, final_size);
+                }
 
                 // Stream should not be writable after it is shutdown in the send-side.
                 self.mark_writable(stream_id, false);
@@ -572,6 +578,11 @@ impl StreamMap {
             Some(s) => s.recv.is_fin(),
             None => true,
         }
+    }
+
+    pub fn stream_fin_received(&self, stream_id: u64) -> bool {
+        self.get(stream_id)
+            .is_none_or(|stream| stream.recv.fin_received)
     }
 
     /// Set user context for a stream.
@@ -712,10 +723,46 @@ impl StreamMap {
         self.rx_almost_full && self.max_rx_data() < self.max_rx_data_next()
     }
 
-    pub fn check_local_bidirectional_stream_open(&self) -> bool {
-        self.streams
-            .keys()
-            .any(|stream_id| is_local(*stream_id) && is_bidi(*stream_id))
+    pub(super) fn check_keep_alive_wanted(&self) -> bool {
+        self.streams.values().any(|stream| {
+            matches!(
+                stream.activity(),
+                Some(StreamActivity::Active | StreamActivity::Pending)
+            )
+        })
+    }
+
+    pub(super) fn describe(&self, now: Instant) -> String {
+        let mut streams: Vec<(u64, &Stream, StreamActivity)> = self
+            .streams
+            .iter()
+            .filter_map(|(&stream_id, stream)| {
+                stream
+                    .activity()
+                    .map(|activity| (stream_id, stream, activity))
+            })
+            .collect();
+        streams.sort_unstable_by_key(|&(stream_id, _, _)| stream_id);
+        let count = |is_counted: fn(u64, StreamActivity) -> bool| {
+            streams
+                .iter()
+                .filter(|&&(stream_id, _, activity)| is_counted(stream_id, activity))
+                .count()
+        };
+        let logged: String = streams
+            .iter()
+            .filter(|&&(_, _, activity)| activity != StreamActivity::Pending)
+            .take(LOGGED_STREAMS_LIMIT)
+            .map(|&(stream_id, stream, _)| stream.describe(stream_id, now))
+            .collect();
+        format!(
+            "num_active_streams: {}, num_pending_streams: {}, num_outgoing_draining_streams: {} {logged}",
+            count(|_, activity| activity == StreamActivity::Active),
+            count(|_, activity| activity == StreamActivity::Pending),
+            count(|stream_id, activity| {
+                activity == StreamActivity::Draining && is_local(stream_id)
+            }),
+        )
     }
 
     /// Return true if need to send stream frames.
@@ -1553,9 +1600,13 @@ impl StreamMap {
 
         let was_readable = stream.is_readable();
         let was_draining = stream.is_draining();
+        if !stream.recv.is_closed() {
+            stream.recv.received_bytes += length as u64;
+        }
 
         // Insert the new data into the stream's receive buffer.
         stream.recv.write(offset, data, fin)?;
+        stream.recv.fin_received |= fin;
 
         if !was_readable && stream.is_readable() {
             self.mark_readable(stream_id, true);
@@ -1749,7 +1800,6 @@ enum StreamFlags {
     Closed = 1 << 2,
 }
 
-#[derive(Default)]
 pub struct Stream {
     /// Whether the stream is bidirectional.
     pub bidi: bool,
@@ -1799,6 +1849,8 @@ pub struct Stream {
 
     /// For holding Application context.
     pub context: Option<Box<dyn Any + Send + Sync>>,
+
+    pub(super) creation_time: Instant,
 
     /// Unique trace id for debug logging.
     trace_id: String,
@@ -1853,8 +1905,38 @@ impl Stream {
             write_thresh: 1,
             flags,
             context: None,
+            creation_time: Instant::now(),
             trace_id: String::new(),
         }
+    }
+
+    fn activity(&self) -> Option<StreamActivity> {
+        if !self.bidi {
+            return (!self.local
+                && !self.recv.is_complete()
+                && (self.recv.read_off == 0 || self.recv.shutdown))
+                .then_some(StreamActivity::Pending);
+        }
+        if self.recv.is_closed() && self.send.is_closed() {
+            return (!self.send.is_complete()).then_some(StreamActivity::Zombie);
+        }
+        if self.recv.fin_received && self.send.fin_sent {
+            return Some(StreamActivity::Draining);
+        }
+        Some(StreamActivity::Active)
+    }
+
+    fn describe(&self, stream_id: u64, now: Instant) -> String {
+        format!(
+            "{{{stream_id}:{};{},{},{},{};{},{}}}",
+            super::describe_duration(now.saturating_duration_since(self.creation_time)),
+            self.send.unsent_off,
+            u8::from(self.send.fin_sent),
+            u8::from(self.send.unsent_off < self.send.write_off),
+            u8::from(self.send.fin_buffered),
+            self.recv.received_bytes,
+            u8::from(self.recv.fin_received),
+        )
     }
 
     /// Set trace id.
@@ -2033,6 +2115,10 @@ pub struct RecvBuf {
     /// Whether the stream's Receive-side has been shut down.
     shutdown: bool,
 
+    received_bytes: u64,
+
+    fin_received: bool,
+
     /// Receive-side stream flow controller.
     flow_control: flowcontrol::FlowControl,
 
@@ -2161,7 +2247,9 @@ impl RecvBuf {
             // update stream received offset to max_off
             self.recv_off = cmp::max(self.recv_off, buf.max_off());
 
-            if !self.shutdown {
+            if self.shutdown {
+                self.read_off = self.recv_off;
+            } else {
                 // Here we take buf.max_off as key but not buf.off,
                 // because buf.off maybe changed while application consuming buf partially.
                 self.data.insert(buf.max_off(), buf);
@@ -2365,6 +2453,10 @@ impl RecvBuf {
     fn is_complete(&self) -> bool {
         self.fin_off == Some(self.read_off)
     }
+
+    fn is_closed(&self) -> bool {
+        self.is_complete() || self.shutdown
+    }
 }
 
 /// Send-side stream buffer.
@@ -2402,6 +2494,10 @@ pub struct SendBuf {
 
     /// The final size of the stream, if known.
     fin_off: Option<u64>,
+
+    fin_buffered: bool,
+
+    fin_sent: bool,
 
     /// Whether the stream's send-side has been shutdown.
     /// If true, no more data can be written to the stream.
@@ -2461,6 +2557,7 @@ impl SendBuf {
 
         if fin {
             self.fin_off = Some(max_off);
+            self.fin_buffered = true;
         }
 
         // We can't do this check earlier because we need to check the fin flag.
@@ -2590,6 +2687,7 @@ impl SendBuf {
         // Note: When send buffer only contains empty buffer with fin flag, send buffer
         // is not ready, but the fin flag will be read out.
         let fin = self.fin_off == Some(next_off);
+        self.fin_sent |= fin;
 
         Ok((out.len() - cap, fin))
     }
@@ -2842,7 +2940,7 @@ impl SendBuf {
     /// Reset the stream and record the received error code
     /// after receiving a STOP_SENDING frame from peer.
     fn stop(&mut self, error_code: u64) -> Result<(u64, u64)> {
-        if self.error.is_some() {
+        if self.error.is_some() || self.is_complete() {
             return Err(Error::Done);
         }
 
@@ -2855,15 +2953,16 @@ impl SendBuf {
 
     /// Shutdown the stream's send-side.
     ///
-    /// Return the stream final size and the number of bytes that have not been sent.
-    fn shutdown(&mut self) -> Result<(u64, u64)> {
+    /// Return the stream final size and the number of bytes that have not been sent,
+    /// or none if a STOP_SENDING frame already reset the stream.
+    fn shutdown(&mut self) -> Result<Option<(u64, u64)>> {
         if self.shutdown {
             return Err(Error::Done);
         }
 
         self.shutdown = true;
 
-        Ok(self.reset())
+        Ok(self.error.is_none().then(|| self.reset()))
     }
 
     /// Return true if the send-side of the stream has been shutdown by application.
@@ -2888,9 +2987,12 @@ impl SendBuf {
         }
     }
 
-    /// Return true if `STOP_SENDING` frame was received.
-    pub fn is_stopped(&self) -> bool {
-        self.error.is_some()
+    fn is_closed(&self) -> bool {
+        self.fin_sent || self.is_reset()
+    }
+
+    pub(super) fn is_reset(&self) -> bool {
+        self.shutdown || self.error.is_some()
     }
 
     pub fn unsent_range(&self) -> Range<u64> {
@@ -3437,5 +3539,109 @@ mod tests {
         assert_eq!(send.read(&mut middle).unwrap(), (70, false));
         assert_eq!(middle[..70].to_vec(), Vec::from_iter(10..80));
         assert!(!send.ready());
+    }
+
+    const TEST_STREAM_LIMIT: u64 = 1_000;
+
+    fn open_test_streams() -> StreamMap {
+        let limits = StreamTransportParams {
+            initial_max_data: TEST_STREAM_LIMIT,
+            initial_max_stream_data_bidi_local: TEST_STREAM_LIMIT,
+            initial_max_stream_data_bidi_remote: TEST_STREAM_LIMIT,
+            initial_max_stream_data_uni: TEST_STREAM_LIMIT,
+            initial_max_streams_bidi: TEST_STREAM_LIMIT,
+            initial_max_streams_uni: TEST_STREAM_LIMIT,
+        };
+        let mut streams = StreamMap::new(TEST_STREAM_LIMIT, TEST_STREAM_LIMIT, limits);
+        streams.update_peer_stream_transport_params(limits);
+        streams
+    }
+
+    fn send_test_data(streams: &mut StreamMap, data: &'static [u8], sent_length: usize) -> u64 {
+        let stream_id = streams.stream_bidi_new(0, false).unwrap();
+        streams
+            .stream_write(stream_id, Bytes::from_static(data), true)
+            .unwrap();
+        let mut packet = vec![0; sent_length];
+        streams
+            .get_mut(stream_id)
+            .unwrap()
+            .send
+            .read(&mut packet)
+            .unwrap();
+        stream_id
+    }
+
+    fn finish_test_exchange(streams: &mut StreamMap) -> u64 {
+        let stream_id = send_test_data(streams, b"ok", 4);
+        streams
+            .on_stream_frame_received(stream_id, 0, 4, true, Bytes::from_static(b"done"))
+            .unwrap();
+        stream_id
+    }
+
+    fn receive_test_unidirectional_stream(streams: &mut StreamMap) {
+        streams
+            .on_stream_frame_received(3, 0, 1, false, Bytes::from_static(b"!"))
+            .unwrap();
+    }
+
+    #[test]
+    fn the_stream_info_counts_and_lists_streams_the_way_quic_session_logs_them() {
+        let mut streams = open_test_streams();
+        let requesting = send_test_data(&mut streams, b"request", 4);
+        for _ in 0..2 {
+            streams
+                .on_stream_frame_received(requesting, 0, 5, false, Bytes::from_static(b"reply"))
+                .unwrap();
+        }
+        finish_test_exchange(&mut streams);
+        let zombie = finish_test_exchange(&mut streams);
+        streams.stream_read(zombie, &mut [0; 4]).unwrap();
+        for _ in 0..4 {
+            streams.stream_bidi_new(0, false).unwrap();
+        }
+        streams.stream_uni_new(0, false).unwrap();
+        receive_test_unidirectional_stream(&mut streams);
+        let created = Instant::now();
+        for stream in streams.streams.values_mut() {
+            stream.creation_time = created;
+        }
+
+        assert_eq!(
+            streams.describe(created + time::Duration::from_millis(1_500)),
+            "num_active_streams: 5, num_pending_streams: 1, num_outgoing_draining_streams: 1 {0:1500ms;4,0,1,1;10,0}{4:1500ms;2,1,0,1;4,1}{8:1500ms;2,1,0,1;4,1}{12:1500ms;0,0,0,0;0,0}{16:1500ms;0,0,0,0;0,0}",
+            "QuicSession::GetStreamsInfoForLogging counts the active streams (neither draining, static nor zombie), the pending ones and the outgoing draining ones, then logs up to five non-static streams of stream_map_, zombies included and pending ones not, as {{id:creation delay;stream_bytes_written,fin_sent,HasBufferedData,fin_buffered;stream_bytes_read with duplicates,fin_received}}"
+        );
+    }
+
+    #[test]
+    fn only_active_or_pending_streams_keep_the_connection_alive() {
+        let mut draining = open_test_streams();
+        finish_test_exchange(&mut draining);
+        let mut cancelled = open_test_streams();
+        let stream_id = send_test_data(&mut cancelled, b"request", 4);
+        for direction in [Shutdown::Read, Shutdown::Write] {
+            cancelled.stream_shutdown(stream_id, direction, 0).unwrap();
+        }
+        let mut ignored = open_test_streams();
+        receive_test_unidirectional_stream(&mut ignored);
+        ignored.stream_shutdown(3, Shutdown::Read, 0).unwrap();
+        ignored
+            .on_stream_frame_received(3, 1, 1, true, Bytes::from_static(b"?"))
+            .unwrap();
+        let mut pending = open_test_streams();
+        receive_test_unidirectional_stream(&mut pending);
+
+        assert_eq!(
+            [
+                draining.check_keep_alive_wanted(),
+                cancelled.check_keep_alive_wanted(),
+                ignored.check_keep_alive_wanted(),
+                pending.check_keep_alive_wanted()
+            ],
+            [false, false, false, true],
+            "QuicSpdySession::ShouldKeepConnectionAlive is GetNumActiveStreams() + pending_streams_size() > 0, so neither a stream that received and sent its FIN, nor one closed by STOP_SENDING and RESET_STREAM, nor a unidirectional stream of an unknown type whose FIN arrived after StopReading, which closes its pending stream once its sequencer consumed every byte, counts"
+        );
     }
 }

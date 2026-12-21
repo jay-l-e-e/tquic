@@ -831,34 +831,11 @@ impl Session {
         self.set_encrypted_client_hello(true);
         self.set_permute_extensions(true);
         self.set_alps_use_new_codepoint(true);
-        self.set_curves("X25519MLKEM768:X25519:P-256:P-384")?;
-
         self.set_group_ids(&[SSL_GROUP_X25519_MLKEM768, 29, 23, 24])?;
         self.set_client_key_shares(&[SSL_GROUP_X25519_MLKEM768, 29])?;
         self.add_application_settings(b"h3", &[])?;
-        self.set_sigalgs("ECDSA+SHA256:RSA-PSS+SHA256:RSA+SHA256:ECDSA+SHA384:RSA-PSS+SHA384:RSA+SHA384:RSA-PSS+SHA512:RSA+SHA512:RSA+SHA1")?;
 
         Ok(())
-    }
-
-    pub fn set_curves(&mut self, curves: &str) -> Result<()> {
-        let cstr = ffi::CString::new(curves)
-            .map_err(|_| Error::TlsFail("curves format error".to_string()))?;
-        unsafe {
-            match SSL_CTX_set1_curves_list(SSL_get_SSL_CTX(self.as_ptr()), cstr.as_ptr()) {
-                1 => Ok(()),
-                _ => Err(Error::TlsFail("SSL set curves failed".to_string())),
-            }
-        }
-    }
-
-    pub fn set_sigalgs(&mut self, sigalgs: &str) -> Result<()> {
-        let cstr = ffi::CString::new(sigalgs)
-            .map_err(|_| Error::TlsFail("sigalgs format error".to_string()))?;
-        match unsafe { SSL_CTX_set1_sigalgs_list(SSL_get_SSL_CTX(self.as_ptr()), cstr.as_ptr()) } {
-            1 => Ok(()),
-            _ => Err(Error::TlsFail("SSL set sigalgs failed".to_string())),
-        }
     }
 
     pub fn set_alps_use_new_codepoint(&mut self, use_new: bool) {
@@ -954,7 +931,6 @@ impl Session {
     }
 
     fn set_alpn(&mut self, protos: &[u8]) -> Result<()> {
-        // SSL_set_alpn_protos() returns 0 on success.
         match unsafe { SSL_set_alpn_protos(self.as_mut_ptr(), protos.as_ptr(), protos.len()) } {
             0 => Ok(()),
             _ => Err(Error::TlsFail("SSL set alpn failed".to_string())),
@@ -1917,30 +1893,44 @@ extern "C" fn cert_decompress_brotli(
     in_data: *const u8,
     in_len: usize,
 ) -> c_int {
-    use std::io::Read;
-
     let compressed = unsafe { std::slice::from_raw_parts(in_data, in_len) };
     let mut decompressed = vec![0u8; uncompressed_len];
+    let mut state = brotli::BrotliState::new_strict(
+        brotli::enc::StandardAlloc::default(),
+        brotli::enc::StandardAlloc::default(),
+        brotli::enc::StandardAlloc::default(),
+    );
+    let (mut available_in, mut input_offset) = (in_len, 0);
+    let (mut available_out, mut output_offset, mut total_out) = (uncompressed_len, 0, 0);
+    let result = brotli::BrotliDecompressStream(
+        &mut available_in,
+        &mut input_offset,
+        compressed,
+        &mut available_out,
+        &mut output_offset,
+        &mut decompressed,
+        &mut total_out,
+        &mut state,
+    );
 
-    match brotli::Decompressor::new(compressed, 4096).read_exact(&mut decompressed) {
-        Ok(()) => {
-            let buffer = unsafe {
-                CRYPTO_BUFFER_new(
-                    decompressed.as_ptr(),
-                    decompressed.len(),
-                    std::ptr::null_mut(),
-                )
-            };
-            if buffer.is_null() {
-                return 0;
-            }
-            unsafe {
-                *out = buffer;
-            }
-            1
-        }
-        Err(_) => 0,
+    if !matches!(result, brotli::BrotliResult::ResultSuccess) || output_offset != uncompressed_len {
+        return 0;
     }
+
+    let buffer = unsafe {
+        CRYPTO_BUFFER_new(
+            decompressed.as_ptr(),
+            decompressed.len(),
+            std::ptr::null_mut(),
+        )
+    };
+    if buffer.is_null() {
+        return 0;
+    }
+    unsafe {
+        *out = buffer;
+    }
+    1
 }
 
 fn map_result_ptr<'a, T>(bssl_result: *const T) -> Result<&'a T> {
@@ -1976,6 +1966,74 @@ mod tests {
     const CLIENT_HELLO_SESSION_ID_OFFSET: usize = 38;
 
     const ALPN_EXTENSION: u16 = 16;
+
+    const CERTIFICATE: &[u8] = b"a certificate chain that the server compressed with brotli";
+
+    fn compress_brotli(input: &[u8], large_window: bool) -> Vec<u8> {
+        let mut compressed = Vec::new();
+        let params = brotli::enc::BrotliEncoderParams {
+            large_window,
+            ..Default::default()
+        };
+
+        brotli::BrotliCompress(&mut &input[..], &mut compressed, &params).unwrap();
+
+        compressed
+    }
+
+    fn decompress_brotli_certificate(
+        compressed: &[u8],
+        uncompressed_len: usize,
+    ) -> Option<Vec<u8>> {
+        let mut buffer = ptr::null_mut();
+        let result = cert_decompress_brotli(
+            ptr::null_mut(),
+            &mut buffer,
+            uncompressed_len,
+            compressed.as_ptr(),
+            compressed.len(),
+        );
+
+        if result != 1 {
+            return None;
+        }
+
+        let decompressed = unsafe {
+            slice::from_raw_parts(CRYPTO_BUFFER_data(buffer), CRYPTO_BUFFER_len(buffer)).to_vec()
+        };
+
+        unsafe { CRYPTO_BUFFER_free(buffer) };
+
+        Some(decompressed)
+    }
+
+    #[test]
+    fn a_brotli_certificate_decompresses_only_as_chrome_decompresses_it() {
+        let compressed = compress_brotli(CERTIFICATE, false);
+        let followed = [compressed.as_slice(), &[u8::MAX]].concat();
+        let truncated = &compressed[..compressed.len() - 1];
+        let large_window = compress_brotli(CERTIFICATE, true);
+
+        assert_eq!(
+            (
+                decompress_brotli_certificate(&compressed, CERTIFICATE.len()),
+                decompress_brotli_certificate(&followed, CERTIFICATE.len()),
+                decompress_brotli_certificate(&compressed, CERTIFICATE.len() - 1),
+                decompress_brotli_certificate(&compressed, CERTIFICATE.len() + 1),
+                decompress_brotli_certificate(truncated, CERTIFICATE.len()),
+                decompress_brotli_certificate(&large_window, CERTIFICATE.len()),
+            ),
+            (
+                Some(CERTIFICATE.to_vec()),
+                Some(CERTIFICATE.to_vec()),
+                None,
+                None,
+                None,
+                None
+            ),
+            "DecompressBrotliCert accepts only a complete RFC 7932 stream without the large-window extension that decompresses to exactly the announced length, and ignores bytes after the stream as BrotliDecoderDecompress does"
+        );
+    }
 
     fn read_selectable_alpn(config: &mut tls::TlsConfig) -> Option<Vec<Vec<u8>>> {
         get_ctx_data_from_ptr::<ApplicationProtocols>(config.ssl_ctx(), *CONTEXT_DATA_INDEX)

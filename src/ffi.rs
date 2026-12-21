@@ -218,7 +218,7 @@ pub extern "C" fn quic_config_set_recv_udp_payload_size(config: &mut Config, v: 
 }
 
 /// Enable the Datagram Packetization Layer Path MTU Discovery
-/// default value is true.
+/// default value is false.
 #[unsafe(no_mangle)]
 pub extern "C" fn enable_dplpmtud(config: &mut Config, v: bool) {
     config.enable_dplpmtud(v);
@@ -372,7 +372,7 @@ pub extern "C" fn quic_config_enable_copa_use_standing_rtt(config: &mut Config, 
     config.enable_copa_use_standing_rtt(v);
 }
 
-/// Set the initial RTT in milliseconds. The default value is 333ms.
+/// Set the initial RTT in milliseconds. The default value is 100ms.
 /// The configuration should be changed with caution. Setting a value less than the default
 /// will cause retransmission of handshake packets to be more aggressive.
 #[unsafe(no_mangle)]
@@ -388,29 +388,10 @@ pub extern "C" fn quic_config_enable_pacing(config: &mut Config, v: bool) {
 }
 
 /// Set clock granularity used by the pacer.
-/// The default value is 10 milliseconds.
+/// The default value is 1 millisecond.
 #[unsafe(no_mangle)]
 pub extern "C" fn quic_config_set_pacing_granularity(config: &mut Config, v: u64) {
     config.set_pacing_granularity(v);
-}
-
-/// Set the linear factor for calculating the probe timeout.
-/// The endpoint do not backoff the first `v` consecutive probe timeouts.
-/// The default value is `0`.
-/// The configuration should be changed with caution. Setting a value greater than the default
-/// will cause retransmission to be more aggressive.
-#[unsafe(no_mangle)]
-pub extern "C" fn quic_config_set_pto_linear_factor(config: &mut Config, v: u64) {
-    config.set_pto_linear_factor(v);
-}
-
-/// Set the upper limit of probe timeout in milliseconds.
-/// A Probe Timeout (PTO) triggers the sending of one or two probe datagrams and enables a
-/// connection to recover from loss of tail packets or acknowledgments.
-/// See RFC 9002 Section 6.2.
-#[unsafe(no_mangle)]
-pub extern "C" fn quic_config_set_max_pto(config: &mut Config, v: u64) {
-    config.set_max_pto(v);
 }
 
 /// Set the `active_connection_id_limit` transport parameter.
@@ -520,8 +501,7 @@ pub extern "C" fn quic_config_enable_retry(config: &mut Config, enabled: bool) {
     config.enable_retry(enabled);
 }
 
-/// Set whether stateless reset is allowed.
-/// Applicable to Endpoint only.
+/// Set whether a received stateless reset closes its connection.
 #[unsafe(no_mangle)]
 pub extern "C" fn quic_config_enable_stateless_reset(config: &mut Config, enabled: bool) {
     config.enable_stateless_reset(enabled);
@@ -1308,12 +1288,6 @@ pub extern "C" fn quic_conn_trace_id(
     let id = conn.trace_id();
     *out = id.as_ptr();
     *out_len = id.len();
-}
-
-/// Check whether the connection is draining.
-#[unsafe(no_mangle)]
-pub extern "C" fn quic_conn_is_draining(conn: &mut Connection) -> bool {
-    conn.is_draining()
 }
 
 /// Check whether the connection is closing.
@@ -2487,7 +2461,8 @@ pub struct Http3Methods {
     /// Called when the stream is finished.
     pub on_stream_finished: Option<fn(ctx: *mut c_void, stream_id: u64)>,
 
-    /// Called when the stream receives a RESET_STREAM frame from the peer.
+    /// Called when the stream receives a RESET_STREAM frame from the peer, or is
+    /// reset because its field section exceeded the local SETTINGS_MAX_FIELD_SECTION_SIZE.
     pub on_stream_reset: Option<fn(ctx: *mut c_void, stream_id: u64, error_code: u64)>,
 
     /// Called when the stream priority is updated.

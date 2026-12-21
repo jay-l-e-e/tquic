@@ -171,30 +171,6 @@ impl Http3Stream {
         Ok(())
     }
 
-    /// Check if the frame type is allowed on the push stream.
-    fn check_frame_on_push_stream(&mut self, frame_type: u64) -> Result<()> {
-        match frame_type {
-            // RFC9114 7. Table 1: HTTP/3 Frames and Stream Type Overview
-            // `CANCEL_PUSH`, `SETTINGS`, `PUSH_PROMISE`, `GOAWAY`, and `MAX_PUSH_ID` frames MUST NOT be sent on the push stream.
-            frame::CANCEL_PUSH_FRAME_TYPE => return Err(Http3Error::FrameUnexpected),
-            frame::SETTINGS_FRAME_TYPE => return Err(Http3Error::FrameUnexpected),
-            frame::PUSH_PROMISE_FRAME_TYPE => return Err(Http3Error::FrameUnexpected),
-            frame::GOAWAY_FRAME_TYPE => return Err(Http3Error::FrameUnexpected),
-            frame::MAX_PUSH_ID_FRAME_TYPE => return Err(Http3Error::FrameUnexpected),
-
-            // RFC9204 7.2. HTTP/3 PRIORITY_UPDATE Frame
-            // The PRIORITY_UPDATE frame MUST be sent on the client control stream (see Section 6.2.1 of [HTTP/3]).
-            // Receiving a PRIORITY_UPDATE frame on a stream other than the client control stream MUST be treated as
-            // a connection error of type H3_FRAME_UNEXPECTED.
-            frame::PRIORITY_UPDATE_FRAME_REQUEST_TYPE => return Err(Http3Error::FrameUnexpected),
-            frame::PRIORITY_UPDATE_FRAME_PUSH_TYPE => return Err(Http3Error::FrameUnexpected),
-
-            _ => (),
-        }
-
-        Ok(())
-    }
-
     /// Get the stream's type.
     pub fn stream_type(&self) -> Option<Http3StreamType> {
         self.stream_type
@@ -215,11 +191,6 @@ impl Http3Stream {
             //  2.optionally, the content, if present, sent as a series of DATA frames, and
             //  3.optionally, the trailer section, if present, sent as a single HEADERS frame.
             Http3StreamType::Control | Http3StreamType::Request => Http3StreamState::FrameType,
-
-            // RFC9114 Push Streams
-            // A push stream is indicated by a stream type of 0x01, followed by the push ID of
-            // the promise that it fulfills, encoded as a variable-length integer.
-            Http3StreamType::Push => Http3StreamState::PushId,
 
             // RFC9204 QPACK encoder stream
             Http3StreamType::QpackEncoder => {
@@ -252,7 +223,13 @@ impl Http3Stream {
         let type_id = self.read_and_parse_varint(conn)?;
 
         // Get stream type from stream type id.
-        let stream_type = Http3StreamType::from_id(type_id)?;
+        let stream_type = match Http3StreamType::from_id(type_id) {
+            Ok(stream_type) => stream_type,
+            Err(e) => {
+                conn.close(true, e.to_wire(), b"Received server push stream")?;
+                return Err(e);
+            }
+        };
         // Set stream type and transition stream state.
         if let Err(e) = self.set_stream_type(stream_type) {
             conn.close(true, e.to_wire(), b"")?;
@@ -260,43 +237,6 @@ impl Http3Stream {
         }
 
         Ok(stream_type)
-    }
-
-    /// Set push ID and transition state to FrameType.
-    fn set_push_id(&mut self, push_id: u64) -> Result<()> {
-        // Ignore push ID temporarily.
-
-        trace!(
-            "stream {} set push id {:?}, transition state from {:?} to FrameType",
-            self.stream_id,
-            push_id,
-            self.state()
-        );
-
-        // RFC9114 6.2.2. Push Streams
-        // A push stream is indicated by a stream type of 0x01, followed by the push ID of the
-        // promise that it fulfills, encoded as a variable-length integer. The remaining data on
-        // this stream consists of HTTP/3 frames, as defined in Section 7.2, and fulfills a promised
-        // server push by zero or more interim HTTP responses followed by a single final HTTP response,
-        // as defined in Section 4.1. Server push and push IDs are described in Section 4.6.
-
-        // Transition the stream state to FrameType and resize the expected bytes to 1.
-        self.transition_state(Http3StreamState::FrameType, 1, true)?;
-
-        Ok(())
-    }
-
-    /// Parse push id.
-    pub fn parse_push_id(&mut self, conn: &mut crate::Connection) -> Result<()> {
-        // Decode push_id from quic stream bytes.
-        let push_id = self.read_and_parse_varint(conn)?;
-
-        if let Err(e) = self.set_push_id(push_id) {
-            conn.close(true, e.to_wire(), b"")?;
-            return Err(e);
-        }
-
-        Ok(())
     }
 
     /// Set the current parsing frame type and transition state to FramePayloadLen.
@@ -309,16 +249,13 @@ impl Http3Stream {
         );
 
         // Check if the frame type is allowed on the current stream type.
-        // Only Control, Request and Push streams can receive HTTP/3 frames.
+        // Only Control and Request streams can receive HTTP/3 frames.
         match self.stream_type {
             Some(Http3StreamType::Control) => {
                 self.check_frame_on_control_stream(frame_type)?;
             }
             Some(Http3StreamType::Request) => {
                 self.check_frame_on_request_stream(frame_type)?;
-            }
-            Some(Http3StreamType::Push) => {
-                self.check_frame_on_push_stream(frame_type)?;
             }
             _ => return Err(Http3Error::FrameUnexpected),
         }
@@ -362,7 +299,6 @@ impl Http3Stream {
     /// Set the frame's payload length and transition state.
     fn set_frame_payload_len(&mut self, frame_payload_len: u64) -> Result<()> {
         let (state, resize) = match self.frame_type {
-            // An empty `DATA` frame carries no payload, skip it and parse the next frame.
             Some(frame::DATA_FRAME_TYPE) if frame_payload_len == 0 => {
                 return self.transition_state(Http3StreamState::FrameType, 1, true);
             }
@@ -533,7 +469,6 @@ impl Http3Stream {
         match self.parse_frame_payload_inner(conn) {
             Ok(v) => Ok(v),
             Err(Http3Error::Done) => Err(Http3Error::Done),
-            // A peer reset ends only its own stream.
             Err(e @ Http3Error::TransportError(crate::Error::StreamReset(_))) => Err(e),
             Err(e) => {
                 error!(
@@ -606,7 +541,7 @@ impl Http3Stream {
         self.data_event_triggered = false;
     }
 
-    /// Mark the stream's read part finished, only request and push streams can be marked as finished.
+    /// Mark the stream's read part finished, only request streams can be marked as finished.
     pub fn mark_read_finished(&mut self) {
         let _ = self.transition_state(Http3StreamState::ReadFinished, 0, false);
     }
@@ -616,7 +551,7 @@ impl Http3Stream {
         self.write_finished
     }
 
-    /// Mark the stream's write part finished, only request and push streams can be marked as finished.
+    /// Mark the stream's write part finished, only request streams can be marked as finished.
     pub fn mark_write_finished(&mut self) {
         self.write_finished = true;
     }
@@ -701,7 +636,6 @@ impl Http3Stream {
 pub enum Http3StreamType {
     Control,
     Request,
-    Push,
     QpackEncoder,
     QpackDecoder,
     /// Unknown stream type, the type id is provided as associated data.
@@ -713,7 +647,10 @@ impl Http3StreamType {
     pub fn from_id(type_id: u64) -> Result<Http3StreamType> {
         match type_id {
             HTTP3_CONTROL_STREAM_TYPE => Ok(Http3StreamType::Control),
-            HTTP3_PUSH_STREAM_TYPE => Ok(Http3StreamType::Push),
+            // RFC9114 4.6. Server Push
+            // A server cannot push until it receives a MAX_PUSH_ID frame. This endpoint never
+            // sends one, so a push stream is a connection error.
+            HTTP3_PUSH_STREAM_TYPE => Err(Http3Error::GeneralProtocolError),
             QPACK_ENCODER_STREAM_TYPE => Ok(Http3StreamType::QpackEncoder),
             QPACK_DECODER_STREAM_TYPE => Ok(Http3StreamType::QpackDecoder),
 
@@ -834,9 +771,6 @@ pub enum Http3StreamState {
     /// Reading and parsing DATA frame's payload.
     Data,
 
-    /// Reading and parsing the push ID.
-    PushId,
-
     /// Reading and parsing QPACK encoder instructions.
     QpackEncoderInstruction,
 
@@ -892,19 +826,6 @@ mod tests {
             }
             Err(e) => Err(e),
         }
-    }
-
-    /// Parse push_id from the cursor and match it with the expected push_id.
-    fn parse_push_id(
-        stream: &mut Http3Stream,
-        cursor: &mut std::io::Cursor<Vec<u8>>,
-        expected_push_id: u64,
-    ) -> Result<()> {
-        // Decode push_id from quic stream bytes.
-        let push_id = read_and_parse_varint(stream, cursor)?;
-        assert_eq!(push_id, expected_push_id);
-
-        stream.set_push_id(push_id)
     }
 
     /// Parse the stream type from the cursor and match it with the expected stream type.
@@ -1051,7 +972,6 @@ mod tests {
         for (type_id, stream_type) in [
             // RFC9114 Defined Uni Stream Types
             (0x0, Http3StreamType::Control),
-            (0x1, Http3StreamType::Push),
             // RFC9204 Defined Uni Stream Types
             (0x2, Http3StreamType::QpackEncoder),
             (0x3, Http3StreamType::QpackDecoder),
@@ -1062,6 +982,11 @@ mod tests {
         ] {
             assert_eq!(Http3StreamType::from_id(type_id), Ok(stream_type));
         }
+
+        assert_eq!(
+            Http3StreamType::from_id(HTTP3_PUSH_STREAM_TYPE),
+            Err(Http3Error::GeneralProtocolError)
+        );
     }
 
     // Test Http3Stream::new
@@ -1205,30 +1130,6 @@ mod tests {
                     Err(Http3Error::FrameUnexpected)
                 );
             }
-        }
-    }
-
-    #[test]
-    fn check_frame_on_push_stream() {
-        let mut stream = Http3Stream::new(0, false);
-
-        for frame_type in [
-            frame::PUSH_PROMISE_FRAME_TYPE,
-            frame::CANCEL_PUSH_FRAME_TYPE,
-            frame::SETTINGS_FRAME_TYPE,
-            frame::GOAWAY_FRAME_TYPE,
-            frame::MAX_PUSH_ID_FRAME_TYPE,
-            frame::PRIORITY_UPDATE_FRAME_REQUEST_TYPE,
-            frame::PRIORITY_UPDATE_FRAME_PUSH_TYPE,
-        ] {
-            assert_eq!(
-                stream.check_frame_on_push_stream(frame_type),
-                Err(Http3Error::FrameUnexpected)
-            );
-        }
-
-        for frame_type in [frame::DATA_FRAME_TYPE, frame::HEADERS_FRAME_TYPE] {
-            assert_eq!(stream.check_frame_on_push_stream(frame_type), Ok(()));
         }
     }
 
@@ -1870,7 +1771,6 @@ mod tests {
             (3, HTTP3_CONTROL_STREAM_TYPE),
             (7, QPACK_ENCODER_STREAM_TYPE),
             (11, QPACK_DECODER_STREAM_TYPE),
-            (15, HTTP3_PUSH_STREAM_TYPE),
         ] {
             let mut d = vec![0; 128];
             let mut b = &mut d[..];
@@ -1958,10 +1858,8 @@ mod tests {
         assert_eq!(stream.state(), Http3StreamState::FrameType);
     }
 
-    // Process one new request stream with a HEADERS frame, an empty DATA frame and a DATA frame.
     #[test]
     fn process_empty_data_frame_before_data_frame_on_request_stream() {
-        // Create a new client-initiated bidirectional stream, stream_id = 0.
         let mut stream = create_request_stream(0, false).unwrap();
 
         let mut d = vec![0; 128];
@@ -1979,18 +1877,14 @@ mod tests {
         len += empty_data_frame.encode(&mut d[len..]).unwrap();
         data_frame.encode(&mut d[len..]).unwrap();
 
-        // Create a new cursor that wraps the encoded QUIC stream bytes.
         let mut cursor = std::io::Cursor::new(d);
 
-        // Parse the HEADERS frame and discard it.
         parse_and_discard_frame(&mut stream, &mut cursor).unwrap();
 
-        // The empty DATA frame is skipped, the stream expects the next frame type.
         parse_frame_type(&mut stream, &mut cursor, frame::DATA_FRAME_TYPE).unwrap();
         parse_frame_payload_length(&mut stream, &mut cursor, 0).unwrap();
         assert_eq!(stream.state(), Http3StreamState::FrameType);
 
-        // The following DATA frame is read as usual.
         parse_frame_type(&mut stream, &mut cursor, frame::DATA_FRAME_TYPE).unwrap();
         parse_frame_payload_length(&mut stream, &mut cursor, payload.len() as u64).unwrap();
         assert_eq!(stream.state(), Http3StreamState::Data);
@@ -2031,76 +1925,6 @@ mod tests {
             parse_frame_type(&mut stream, &mut cursor, frame::DATA_FRAME_TYPE),
             Err(Http3Error::FrameUnexpected)
         );
-    }
-
-    // Process one new push stream with a HEADERS frame and a DATA frame.
-    #[test]
-    fn process_new_push_stream_with_headers_and_data() {
-        let mut d = vec![0; 128];
-        let mut b = &mut d[..];
-
-        let field_section = vec![0x65, 0x66, 0x67, 0x68, 0x69, 0x70, 0x71];
-        let headers_frame = frame::Http3Frame::Headers {
-            field_section: field_section.clone(),
-        };
-
-        let payload = vec![0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x80];
-        let data_frame = frame::Http3Frame::Data {
-            data: payload.clone(),
-        };
-
-        let expected_push_id = 1;
-
-        // Create a new server-initiated unidirectional stream, stream_id = 3.
-        let mut stream = create_uni_stream(3, false).unwrap();
-        let mut len = b.write_varint(HTTP3_PUSH_STREAM_TYPE).unwrap();
-        len += b.write_varint(expected_push_id).unwrap();
-        len += headers_frame.encode(&mut d[len..]).unwrap();
-        data_frame.encode(&mut d[len..]).unwrap();
-
-        // Create a new cursor that wraps the encoded QUIC stream bytes.
-        let mut cursor = std::io::Cursor::new(d);
-
-        // Parse the push stream type.
-        parse_uni_stream_type(&mut stream, &mut cursor, HTTP3_PUSH_STREAM_TYPE).unwrap();
-        assert_eq!(stream.state(), Http3StreamState::PushId);
-
-        // Parse the push ID.
-        parse_push_id(&mut stream, &mut cursor, expected_push_id).unwrap();
-        assert_eq!(stream.state(), Http3StreamState::FrameType);
-
-        // Parse the HEADERS frame type.
-        parse_frame_type(&mut stream, &mut cursor, frame::HEADERS_FRAME_TYPE).unwrap();
-        assert_eq!(stream.state(), Http3StreamState::FramePayloadLen);
-
-        // Parse the HEADERS frame payload length.
-        parse_frame_payload_length(&mut stream, &mut cursor, field_section.len() as u64).unwrap();
-        assert_eq!(stream.state(), Http3StreamState::FramePayload);
-
-        // Parse the HEADERS frame payload.
-        assert_eq!(
-            parse_frame_payload(&mut stream, &mut cursor),
-            Ok((headers_frame, field_section.len() as u64))
-        );
-        assert_eq!(stream.state(), Http3StreamState::FrameType);
-
-        // Parse the DATA frame type.
-        parse_frame_type(&mut stream, &mut cursor, frame::DATA_FRAME_TYPE).unwrap();
-        assert_eq!(stream.state(), Http3StreamState::FramePayloadLen);
-
-        // Parse the DATA frame payload length.
-        parse_frame_payload_length(&mut stream, &mut cursor, payload.len() as u64).unwrap();
-        assert_eq!(stream.state(), Http3StreamState::Data);
-
-        // Parse the DATA payload.
-        let mut recv_buf = vec![0; payload.len()];
-        assert_eq!(
-            read_data_from_quic(&mut stream, &mut cursor, &mut recv_buf),
-            Ok(payload.len())
-        );
-        assert_eq!(payload, recv_buf);
-
-        assert_eq!(stream.state(), Http3StreamState::FrameType);
     }
 
     // Process reserved type stream.

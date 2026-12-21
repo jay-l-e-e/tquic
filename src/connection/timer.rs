@@ -35,9 +35,6 @@ pub(crate) enum Timer {
     /// When to determine the handshake is failed if it is not completed in time.
     Handshake,
 
-    /// When the timer expires, the connection has been gracefully terminated.
-    Draining,
-
     /// When keys are discarded because they should not be needed anymore
     KeyDiscard,
 
@@ -74,11 +71,6 @@ impl TimerTable {
     pub fn next_timeout(&self) -> Option<Instant> {
         self.expires.iter().filter_map(|&x| x).min()
     }
-
-    /// Check whether the given timer is expired
-    pub fn is_expired(&self, timer: Timer, after: Instant) -> bool {
-        self.expires[timer as usize].is_some_and(|x| x <= after)
-    }
 }
 
 #[cfg(test)]
@@ -102,7 +94,6 @@ mod tests {
 
         assert_eq!(timers.get(Timer::LossDetection), Some(loss_time));
         assert_eq!(timers.get(Timer::Idle), Some(idle_time));
-        assert_eq!(timers.get(Timer::Draining), None);
         assert_eq!(timers.get(Timer::KeyDiscard), None);
         assert_eq!(timers.next_timeout(), Some(loss_time));
 
@@ -111,28 +102,5 @@ mod tests {
         assert_eq!(timers.get(Timer::LossDetection), None);
         assert_eq!(timers.get(Timer::Idle), Some(idle_time));
         assert_eq!(timers.next_timeout(), Some(idle_time));
-    }
-
-    #[test]
-    fn timer_expiration() {
-        let mut timers = TimerTable::default();
-        let now = Instant::now();
-        let loss_time = now.add(Duration::from_millis(200));
-        let idle_time = now.add(Duration::from_millis(3000));
-        timers.set(Timer::LossDetection, loss_time);
-        timers.set(Timer::Idle, idle_time);
-
-        assert!(!timers.is_expired(Timer::LossDetection, now));
-        assert!(!timers.is_expired(Timer::Idle, now));
-
-        // Advance ticks
-        let now = loss_time;
-        assert!(timers.is_expired(Timer::LossDetection, now));
-        assert!(!timers.is_expired(Timer::Idle, now));
-
-        // Advance ticks
-        let now = idle_time;
-        assert!(timers.is_expired(Timer::LossDetection, now));
-        assert!(timers.is_expired(Timer::Idle, now));
     }
 }

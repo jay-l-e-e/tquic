@@ -2402,7 +2402,7 @@ dependencies = [
 
 [[package]]
 name = "tquic-mimic-chromium-client"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "boring-sys-vendit",
  "brotli",
@@ -2413,7 +2413,6 @@ dependencies = [
  "enumflags2",
  "env_logger",
  "flate2",
- "futures",
  "h3",
  "h3-quinn",
  "hex",
@@ -2444,7 +2443,6 @@ dependencies = [
  "tokio",
  "url",
  "winapi",
- "zstd",
 ]
 
 [[package]]

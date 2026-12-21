@@ -323,30 +323,19 @@ impl Http3Connection {
         }
 
         if !self.streams.contains_key(&stream_id) {
-            // Stream doesn't exist, ignore the prioritization.
             return Ok(());
         }
 
-        if !conn.stream_finished(stream_id) {
-            info!(
-                "{:?} stream {} shutdown read prematurely",
-                self.trace_id, stream_id
-            );
-            let _ = conn.stream_shutdown(stream_id, crate::Shutdown::Read, error_code);
-            self.cancel_field_section(conn, stream_id)?;
-        }
-
-        let stream = self.streams.get(&stream_id).unwrap();
-        if !stream.write_finished() {
-            info!(
-                "{:?} stream {} shutdown write prematurely",
-                self.trace_id, stream_id
-            );
-            let _ = conn.stream_shutdown(stream_id, crate::Shutdown::Write, error_code);
-        }
-
+        let is_fin_received = conn.stream_fin_received(stream_id);
+        let _ = conn.stream_shutdown(stream_id, crate::Shutdown::Read, error_code);
+        let _ = conn.stream_shutdown(stream_id, crate::Shutdown::Write, error_code);
         self.stream_destroy(stream_id);
-        Ok(())
+
+        if is_fin_received {
+            return Ok(());
+        }
+
+        self.cancel_field_section(conn, stream_id)
     }
 
     /// Destroy the given stream.
@@ -590,8 +579,12 @@ impl Http3Connection {
         let send_capacity = match conn.stream_capacity(stream_id) {
             Ok(v) => v,
             Err(e) => {
+                let _ = conn.stream_want_write(stream_id, false);
+
                 if conn.stream_finished(stream_id) {
                     self.stream_destroy(stream_id);
+                } else if let Some(stream) = self.streams.get_mut(&stream_id) {
+                    stream.mark_write_finished();
                 }
 
                 return Err(e.into());
@@ -882,11 +875,8 @@ impl Http3Connection {
             | stream::QPACK_ENCODER_STREAM_TYPE
             | stream::QPACK_DECODER_STREAM_TYPE => (0, false),
 
-            // Default priority(3 + 124) for push streams.
-            stream::HTTP3_PUSH_STREAM_TYPE => (127, true),
-
             // Other streams are scheduled with the lowest priority.
-            // Note that we only support control, QPACK encoder/decoder and push streams for now.
+            // Note that we only support control and QPACK encoder/decoder streams for now.
             _ => (255, false),
         }
     }
@@ -1197,15 +1187,16 @@ impl Http3Connection {
         &mut self,
         conn: &mut Connection,
         stream_id: u64,
+        required_insert_count: u64,
     ) -> Result<(u64, Http3Event)> {
-        conn.stream_shutdown(
-            stream_id,
-            crate::Shutdown::Read,
-            Http3Error::ExcessiveLoad.to_wire(),
-        )?;
-        self.cancel_field_section(conn, stream_id)?;
+        let error_code = Http3Error::ExcessiveLoad.to_wire();
 
-        Err(Http3Error::ExcessiveLoad)
+        self.qpack_decoder
+            .finish_section(stream_id, required_insert_count)?;
+        self.flush_qpack_decoder_instructions(conn)?;
+        self.stream_close_with_error(conn, stream_id, error_code)?;
+
+        Ok((stream_id, Http3Event::Reset(error_code)))
     }
 
     fn flush_qpack_stream(conn: &mut Connection, stream: &mut QpackSendStream) -> Result<()> {
@@ -1297,7 +1288,9 @@ impl Http3Connection {
                 Ok(headers)
             }) {
             Ok(headers) => headers,
-            Err(Http3Error::ExcessiveLoad) => return self.refuse_field_section(conn, stream_id),
+            Err(Http3Error::ExcessiveLoad) => {
+                return self.refuse_field_section(conn, stream_id, required_insert_count);
+            }
             Err(e) => return self.fail_field_section(conn, stream_id, e),
         };
 
@@ -1673,72 +1666,6 @@ impl Http3Connection {
         }
     }
 
-    /// Process readable HTTP/3 push stream.
-    ///
-    /// Note that the polling parameter indicates whether the current API is called via poll.
-    /// If it is not called via poll, i.e. called via recv_body, do not trigger any events.
-    fn process_readable_push_stream(
-        &mut self,
-        conn: &mut Connection,
-        stream_id: u64,
-        polling: bool,
-    ) -> Result<(u64, Http3Event)> {
-        // Here we get a new reference to the stream for each iteration, to solve the problem of
-        // borrowing `self` for the entire duration of the loop, because we'll need to borrow it
-        // again in inner block.
-        while let Some(stream) = self.streams.get_mut(&stream_id) {
-            match stream.state() {
-                Http3StreamState::PushId => {
-                    stream.parse_push_id(conn)?;
-                }
-
-                Http3StreamState::FrameType => {
-                    stream.parse_frame_type(conn)?;
-                }
-
-                Http3StreamState::FramePayloadLen => {
-                    stream.parse_frame_payload_length(conn)?;
-                }
-
-                Http3StreamState::FramePayload => {
-                    // For application-layer initiated streams with frame data, events are reported
-                    // only when polling.
-                    if !polling {
-                        break;
-                    }
-
-                    let (frame, payload_len) = stream.parse_frame_payload(conn)?;
-                    match self.process_frame(conn, stream_id, frame, payload_len) {
-                        Ok(ev) => return Ok(ev),
-                        // Done means that the frame has been processed, but there may be more data in the stream to process.
-                        Err(Http3Error::Done) => {
-                            // If the stream is finished, return early to avoid trying to read again on a closed stream.
-                            if conn.stream_finished(stream_id) {
-                                break;
-                            }
-                        }
-                        Err(e) => return Err(e),
-                    };
-                }
-
-                Http3StreamState::Data => {
-                    // 1. If not polling, we don't need to trigger events.
-                    // 2. If polling, we don't need to trigger events repeatedly during one poll.
-                    if !polling || !stream.trigger_data_event() {
-                        break;
-                    }
-                    return Ok((stream_id, Http3Event::Data));
-                }
-
-                Http3StreamState::ReadFinished => break,
-
-                _ => unreachable!(),
-            }
-        }
-
-        Err(Http3Error::Done)
-    }
-
     /// Process readable HTTP/3 control stream.
     fn process_readable_control_stream(
         &mut self,
@@ -1802,22 +1729,16 @@ impl Http3Connection {
 
             // Request stream always a bididirectional stream, so it won't reach here.
             Http3StreamType::Request => unreachable!(),
-
-            Http3StreamType::Push => unreachable!(),
         }
 
         Ok(())
     }
 
-    /// Process readable unidirectional stream, maybe control, push or QPACK encoder/decoder stream.
-    ///
-    /// Note that the polling parameter indicates whether the current API is called via poll.
-    /// If it is not called via poll, i.e. called via recv_body, do not trigger any events.
+    /// Process readable unidirectional stream, maybe control or QPACK encoder/decoder stream.
     fn process_readable_uni_stream(
         &mut self,
         conn: &mut Connection,
         stream_id: u64,
-        polling: bool,
     ) -> Result<(u64, Http3Event)> {
         let stream = match self.streams.get_mut(&stream_id) {
             Some(stream) => stream,
@@ -1836,10 +1757,6 @@ impl Http3Connection {
                 return self.process_readable_control_stream(conn, stream_id);
             }
 
-            Http3StreamType::Push => {
-                return self.process_readable_push_stream(conn, stream_id, polling);
-            }
-
             // Actually, Encoder and Decoder have different parsing instruction formats,
             // but since we don't support dynamic table, we handle them here.
             Http3StreamType::QpackEncoder | Http3StreamType::QpackDecoder => {
@@ -1847,8 +1764,11 @@ impl Http3Connection {
             }
 
             Http3StreamType::Unknown(_) => {
-                // Unknown stream types, ignore it and shutdown stream with H3_NO_ERROR(0x100).
-                conn.stream_shutdown(stream_id, crate::Shutdown::Read, 0x100)?;
+                conn.stream_shutdown(
+                    stream_id,
+                    crate::Shutdown::Read,
+                    Http3Error::StreamCreationError.to_wire(),
+                )?;
             }
 
             Http3StreamType::Request => unreachable!(),
@@ -1907,8 +1827,6 @@ impl Http3Connection {
                 }
 
                 Http3StreamState::Data => {
-                    // A peer reset inside a DATA frame leaves the stream finished and readable.
-                    // Read it so the reset is reported instead of a truncated body.
                     if conn.stream_finished(stream_id) && conn.stream_readable(stream_id) {
                         conn.stream_read(stream_id, &mut [])?;
                     }
@@ -1953,12 +1871,12 @@ impl Http3Connection {
         };
 
         match crate::stream::is_bidi(stream_id) {
-            false => self.process_readable_uni_stream(conn, stream_id, polling),
+            false => self.process_readable_uni_stream(conn, stream_id),
             true => self.process_readable_request_stream(conn, stream_id, polling),
         }
     }
 
-    /// Mark a request or push stream as finished, and add it to the list of finished streams.
+    /// Mark a request stream as finished, and add it to the list of finished streams.
     fn finish_stream(&mut self, conn: &Connection, stream_id: u64) {
         trace!("{:?} stream {} finished", conn.trace_id(), stream_id);
         self.process_finished_stream(stream_id);
@@ -1978,13 +1896,10 @@ impl Http3Connection {
                 return;
             }
 
-            match stream.stream_type() {
-                Some(Http3StreamType::Request) | Some(Http3StreamType::Push) => {
-                    stream.mark_read_finished();
-                    self.finished_streams.push_back(stream_id);
-                }
-                _ => (),
-            };
+            if stream.stream_type() == Some(Http3StreamType::Request) {
+                stream.mark_read_finished();
+                self.finished_streams.push_back(stream_id);
+            }
         }
     }
 
@@ -2025,7 +1940,7 @@ impl Http3Connection {
             return Err(Http3Error::Done);
         }
 
-        match self.process_readable_uni_stream(conn, stream_id, true) {
+        match self.process_readable_uni_stream(conn, stream_id) {
             Ok(ev) => return Ok(ev),
             Err(Http3Error::Done) => (),
             Err(e) => return Err(e),

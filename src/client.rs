@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::rc::Rc;
@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use mio::net::UdpSocket;
-use mio::{Events, Interest, Poll, Token, Waker};
-use serde_json::{Value, json};
+use mio::{Events, Interest, Poll, Registry, Token, Waker};
+use serde_json::Value;
 use url::Url;
 
 use crate::PacketSendHandler;
@@ -28,11 +28,31 @@ const CHROMIUM_MAX_FIELD_SECTION_SIZE: u64 = 256 * 1024;
 
 const CHROMIUM_QPACK_BLOCKED_STREAMS: u64 = 100;
 
+const CHROMIUM_INITIAL_CONGESTION_WINDOW: u64 = 32;
+
+const CHROMIUM_MINIMUM_CONGESTION_WINDOW: u64 = 2;
+
+const CHROMIUM_UNDECRYPTABLE_PACKET_LIMIT: usize = 100;
+
 const PRIORITY_HEADER_NAME: &str = "priority";
 
 const CONTENT_LENGTH_HEADER_NAME: &str = "content-length";
 
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const NO_BUFFER_SPACE_RETRY_LIMIT: u32 = 12;
+
+const NO_BUFFER_SPACE_FIRST_RETRY_DELAY: Duration = Duration::from_millis(1);
+
+#[cfg(unix)]
+const NO_BUFFER_SPACE_ERROR: i32 = libc::ENOBUFS;
+
+#[cfg(windows)]
+const NO_BUFFER_SPACE_ERROR: i32 = winapi::um::winsock2::WSAENOBUFS;
+
+#[cfg(unix)]
+const MESSAGE_TOO_BIG_ERROR: i32 = libc::EMSGSIZE;
+
+#[cfg(windows)]
+const MESSAGE_TOO_BIG_ERROR: i32 = winapi::um::winsock2::WSAEMSGSIZE;
 
 const SESSIONS_PER_SERVER: usize = 2;
 
@@ -116,9 +136,6 @@ pub struct ClientProtocolOptions {
     pub handshake_timeout: Option<u64>,
     pub idle_timeout: Option<u64>,
     pub idle_timeout_before_handshake: Option<u64>,
-    pub initial_rtt: Option<u64>,
-    pub pto_linear_factor: Option<u64>,
-    pub max_pto: Option<u64>,
     pub cid_len: Option<usize>,
     pub send_batch_size: Option<usize>,
     pub disable_encryption: Option<bool>,
@@ -137,7 +154,7 @@ impl Default for ClientProtocolOptions {
             enable_early_data: true,
             certificate_compression: vec![CertCompressionAlgorithm::Brotli],
             disable_stateless_reset: false,
-            congestion_control: CongestionControlAlgorithm::Bbr,
+            congestion_control: CongestionControlAlgorithm::Cubic,
             max_concurrent_conns: Some(1),
             max_concurrent_requests: Some(100),
             alpn: Some(vec!["h3".to_string()]),
@@ -147,8 +164,8 @@ impl Default for ClientProtocolOptions {
             initial_max_stream_data_bidi_local: None,
             initial_max_stream_data_bidi_remote: None,
             initial_max_stream_data_uni: None,
-            initial_congestion_window: Some(32),
-            min_congestion_window: Some(4),
+            initial_congestion_window: Some(CHROMIUM_INITIAL_CONGESTION_WINDOW),
+            min_congestion_window: Some(CHROMIUM_MINIMUM_CONGESTION_WINDOW),
             enable_multipath: None,
             multipath_algorithm: MultipathAlgorithm::MinRtt,
             active_connection_id_limit: Some(2),
@@ -157,9 +174,6 @@ impl Default for ClientProtocolOptions {
             handshake_timeout: Some(10000),
             idle_timeout: Some(30000),
             idle_timeout_before_handshake: Some(5000),
-            initial_rtt: Some(333),
-            pto_linear_factor: Some(10),
-            max_pto: Some(10000),
             cid_len: Some(8),
             send_batch_size: Some(1),
             disable_encryption: None,
@@ -219,7 +233,6 @@ impl RequestOptions<String, String> {
 #[derive(Debug, Clone)]
 pub struct Response {
     pub status: u16,
-    pub status_text: String,
     pub headers: Value,
     pub body: Vec<u8>,
 }
@@ -228,75 +241,6 @@ pub struct Response {
 pub struct ResponseHead {
     pub status: u16,
     pub headers: Value,
-}
-
-impl Response {
-    pub fn body_text(&self) -> String {
-        let content_encoding = match &self.headers {
-            Value::Object(map) => {
-                if let Some(v) = map.get("content-encoding") {
-                    match v {
-                        Value::String(s) => Some(s.to_ascii_lowercase()),
-
-                        Value::Array(list) => list.iter().find_map(|item| match item {
-                            Value::String(s) => Some(s.to_ascii_lowercase()),
-
-                            _ => None,
-                        }),
-
-                        _ => None,
-                    }
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        };
-
-        if let Some(encoding) = content_encoding.as_deref() {
-            if encoding == "gzip" {
-                let mut decoder = flate2::read::GzDecoder::new(&self.body[..]);
-                let mut output_string = String::new();
-
-                if std::io::Read::read_to_string(&mut decoder, &mut output_string).is_ok() {
-                    return output_string;
-                }
-            }
-
-            if encoding == "deflate" {
-                let mut decoder = flate2::read::DeflateDecoder::new(&self.body[..]);
-                let mut output_string = String::new();
-
-                if std::io::Read::read_to_string(&mut decoder, &mut output_string).is_ok() {
-                    return output_string;
-                }
-            }
-
-            if encoding == "br" {
-                let mut decoder = brotli::Decompressor::new(&self.body[..], 4096);
-                let mut output_bytes = Vec::new();
-
-                if std::io::copy(&mut decoder, &mut output_bytes).is_ok()
-                    && let Ok(decoded_string) = String::from_utf8(output_bytes)
-                {
-                    return decoded_string;
-                }
-            }
-
-            if encoding == "zstd"
-                && let Ok(mut decoder) = zstd::Decoder::new(&self.body[..])
-            {
-                let mut output_string = String::new();
-
-                if std::io::Read::read_to_string(&mut decoder, &mut output_string).is_ok() {
-                    return output_string;
-                }
-            }
-        }
-
-        String::from_utf8(self.body.clone())
-            .unwrap_or_else(|_| String::from_utf8_lossy(&self.body).into_owned())
-    }
 }
 
 #[derive(Clone)]
@@ -374,14 +318,11 @@ impl Exchange {
         self.can_send_early_data = false;
     }
 
-    fn build_response(&self) -> Response {
-        let status = self.response_status.unwrap_or(0);
-
+    fn build_response(self) -> Response {
         Response {
-            status,
-            status_text: status_text(status).to_string(),
+            status: self.response_status.unwrap_or(0),
             headers: build_response_headers(&self.response_headers),
-            body: self.response_body.clone(),
+            body: self.response_body,
         }
     }
 
@@ -470,6 +411,16 @@ struct InternalState {
 }
 
 impl InternalState {
+    fn admit_requests(&mut self, connection: &mut Connection) {
+        if self.http3.is_none() {
+            self.http3 = create_chromium_http3_config()
+                .and_then(|config| Http3Connection::new_with_quic_conn(connection, &config))
+                .ok();
+        }
+
+        self.is_connection_ready = true;
+    }
+
     fn read_exchange_id(&self, stream_id: u64) -> Option<u64> {
         self.exchanges
             .iter()
@@ -523,12 +474,6 @@ impl InternalState {
         }
     }
 
-    fn fail_exchange(&mut self, exchange_id: u64, reason: String) {
-        if let Some(exchange) = self.exchanges.get_mut(&exchange_id) {
-            exchange.fail(reason);
-        }
-    }
-
     fn fail_open_exchanges(&mut self, reason: &str) {
         for exchange in self
             .exchanges
@@ -571,10 +516,6 @@ impl InternalState {
                     return;
                 }
 
-                // The server stopped reading the request, as it may once it
-                // answers early (RFC 9114 Section 4.1). The rest of the body is
-                // dropped, and the exchange ends with the response or with a
-                // reset of the stream, as Chrome keeps reading the response.
                 Err(Http3Error::TransportError(crate::Error::StreamStopped(_))) => return,
 
                 Err(error) => {
@@ -613,23 +554,17 @@ impl InternalState {
 pub struct Client {
     endpoint: Endpoint,
     config: Config,
-    socket_ipv4: Option<EcnSocket>,
-    socket_ipv6: Option<EcnSocket>,
+    sender: Rc<UdpSender>,
     state: Rc<RefCell<InternalState>>,
-    receive_buffer: Vec<u8>,
+    receive_buffer: Rc<RefCell<Vec<u8>>>,
     poll: Poll,
     events: Events,
     waker: Arc<Waker>,
-    has_opened: bool,
 }
 
 impl Client {
     pub fn read_waker(&self) -> Arc<Waker> {
         self.waker.clone()
-    }
-
-    pub fn read_timeout(&self) -> Option<Duration> {
-        self.endpoint.timeout()
     }
 
     pub fn read_smoothed_rtt(&mut self) -> Option<Duration> {
@@ -647,14 +582,6 @@ impl Client {
 
     pub fn check_handshake_completed(&self) -> bool {
         self.state.borrow().has_completed_handshake
-    }
-
-    pub fn check_resumed(&mut self) -> bool {
-        let index = self.state.borrow().current_connection_index;
-
-        index
-            .and_then(|index| self.endpoint.conn_get_mut(index))
-            .is_some_and(|connection| connection.is_resumed())
     }
 
     pub fn check_in_early_data(&mut self) -> bool {
@@ -708,9 +635,9 @@ impl Client {
             return false;
         };
 
-        self.endpoint.conn_get_mut(index).is_some_and(|connection| {
-            !connection.is_draining() && !connection.is_closing() && !connection.is_closed()
-        })
+        self.endpoint
+            .conn_get_mut(index)
+            .is_some_and(|connection| !connection.is_closing() && !connection.is_closed())
     }
 
     fn compose_connection_config(&self) -> Option<Config> {
@@ -728,6 +655,7 @@ impl Client {
         let mut config = Config::new()?;
 
         config.set_omit_client_initial_scid(true);
+        config.set_max_undecryptable_packets(CHROMIUM_UNDECRYPTABLE_PACKET_LIMIT);
         config.enable_stateless_reset(!protocol_options.disable_stateless_reset);
 
         if let Some(value) = protocol_options.handshake_timeout {
@@ -740,18 +668,6 @@ impl Client {
 
         if let Some(value) = protocol_options.idle_timeout_before_handshake {
             config.set_max_idle_timeout_before_handshake(value);
-        }
-
-        if let Some(value) = protocol_options.initial_rtt {
-            config.set_initial_rtt(value);
-        }
-
-        if let Some(value) = protocol_options.pto_linear_factor {
-            config.set_pto_linear_factor(value);
-        }
-
-        if let Some(value) = protocol_options.max_pto {
-            config.set_max_pto(value);
         }
 
         if let Some(value) = protocol_options.cid_len {
@@ -869,51 +785,30 @@ impl Client {
 
         config.set_tls_config(tls);
 
-        let local_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
-        let local_v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
-        let socket_ipv4 = bind_registered_udp(&poll, local_v4, IPV4_SOCKET_TOKEN);
-        let socket_ipv6 = bind_registered_udp(&poll, local_v6, IPV6_SOCKET_TOKEN);
         let state = Rc::new(RefCell::new(InternalState::new(
             protocol_options.response_body_limit,
         )));
-        let handler = ClientHandler::new(state.clone());
-        let sender = std::rc::Rc::new(UdpSender {
-            socket_ipv4: socket_ipv4.as_ref().map(|socket| socket.udp_socket.clone()),
-            socket_ipv6: socket_ipv6.as_ref().map(|socket| socket.udp_socket.clone()),
-        });
-        let endpoint = Endpoint::new(Box::new(config.clone()), Box::new(handler), sender);
+        let receive_buffer = Rc::new(RefCell::new(vec![0u8; RECEIVE_BUFFER_SIZE]));
+        let handler = ClientHandler::new(state.clone(), receive_buffer.clone());
+        let sender = Rc::new(UdpSender::new(poll.registry().try_clone()?));
+        let endpoint = Endpoint::new(Box::new(config.clone()), Box::new(handler), sender.clone());
 
         Ok(Self {
             endpoint,
             config,
-            socket_ipv4,
-            socket_ipv6,
+            sender,
             state,
-            receive_buffer: vec![0u8; RECEIVE_BUFFER_SIZE],
+            receive_buffer,
             poll,
             events: Events::with_capacity(POLL_EVENT_CAPACITY),
             waker,
-            has_opened: false,
         })
     }
 
     fn connect(&mut self, uri: &Url, remote: SocketAddr) -> AnyError<()> {
         let server_name_owned = uri.domain().map(|s| s.to_string());
         let server_name = server_name_owned.as_deref();
-
-        let local_address = if remote.is_ipv4() {
-            let socket = self
-                .socket_ipv4
-                .as_ref()
-                .ok_or_else(|| "no ipv4 socket".to_string())?;
-            socket.udp_socket.local_addr()?
-        } else {
-            let socket = self
-                .socket_ipv6
-                .as_ref()
-                .ok_or_else(|| "no ipv6 socket".to_string())?;
-            socket.udp_socket.local_addr()?
-        };
+        let local_address = self.sender.bind(remote)?;
 
         let (session, address_token) = {
             let mut state = self.state.borrow_mut();
@@ -941,20 +836,23 @@ impl Client {
     }
 
     fn read_socket(&mut self) -> AnyError<()> {
-        for socket in [&self.socket_ipv4, &self.socket_ipv6].into_iter().flatten() {
+        let sockets = self.sender.sockets.borrow();
+        let mut receive_buffer = self.receive_buffer.borrow_mut();
+
+        for socket in [&sockets.ipv4, &sockets.ipv6].into_iter().flatten() {
             loop {
-                match socket.receive_from(&mut self.receive_buffer) {
+                match socket.socket.receive_from(&mut receive_buffer) {
                     Ok((read_length, remote_address, ecn_codepoint)) => {
                         let packet_info = PacketInfo {
                             src: remote_address,
-                            dst: socket.udp_socket.local_addr()?,
+                            dst: socket.local_address,
                             time: Instant::now(),
                             ecn_codepoint,
                         };
 
                         let _ = self
                             .endpoint
-                            .recv(&mut self.receive_buffer[..read_length], &packet_info);
+                            .recv(&mut receive_buffer[..read_length], &packet_info);
                     }
 
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -1033,13 +931,6 @@ impl Client {
         self.endpoint
             .with_connection_mut(connection_index, |connection| {
                 let mut state = state_handle.borrow_mut();
-
-                if state.http3.is_none()
-                    && let Ok(h3_config) = create_chromium_http3_config()
-                {
-                    state.http3 = Http3Connection::new_with_quic_conn(connection, &h3_config).ok();
-                }
-
                 let has_body = {
                     let InternalState {
                         http3, exchanges, ..
@@ -1086,7 +977,7 @@ impl Client {
 
                     if let Err(err) = http3.send_headers(connection, stream_id, &headers, !has_body)
                     {
-                        http3.stream_close(connection, stream_id).ok();
+                        http3.stream_cancel(connection, stream_id).ok();
                         exchange.fail(format!("failed to send headers: {err:?}"));
 
                         return;
@@ -1114,7 +1005,22 @@ impl Client {
         Ok(())
     }
 
+    fn admit_early_data(&mut self) {
+        let index = self.state.borrow().current_connection_index;
+
+        if let Some(connection) = index
+            .and_then(|index| self.endpoint.conn_get_mut(index))
+            .filter(|connection| connection.is_in_early_data())
+        {
+            self.state.borrow_mut().admit_requests(connection);
+        }
+    }
+
     fn start_planned_requests(&mut self) -> AnyError<()> {
+        if !self.check_usable() {
+            return Ok(());
+        }
+
         let (connection_index, is_connection_ready, is_confirmation_required) = {
             let state = self.state.borrow();
 
@@ -1178,80 +1084,34 @@ impl Client {
         });
     }
 
-    fn expire_exchange(&mut self, exchange_id: u64) -> AnyError<()> {
-        let is_open = self
-            .state
-            .borrow()
-            .exchanges
-            .get(&exchange_id)
-            .is_some_and(|exchange| !exchange.is_finished);
-
-        if is_open {
-            self.cancel_stream(exchange_id);
-            self.state
-                .borrow_mut()
-                .fail_exchange(exchange_id, "request timeout".to_string());
-            self.endpoint.process_connections()?;
-        }
-
-        Ok(())
-    }
-
-    fn settle_connection(
-        &mut self,
-        uri: &Url,
-        remote: Option<SocketAddr>,
-    ) -> Result<(), RequestFailure> {
+    fn settle_connection(&mut self) -> Result<(), RequestFailure> {
         self.settle_idle_connection();
 
         if self.check_usable() {
             return Ok(());
         }
 
-        if !self.check_idle() {
-            return Err(RequestFailure::Unprocessed(
-                "the connection goes away".to_string(),
-            ));
-        }
-
-        // A caller that opens the connection resolved its destination, which
-        // the URL alone does not give, so the client never resolves the URL
-        // and connects on its own for it.
-        if remote.is_none() && self.has_opened {
-            return Err(RequestFailure::Unprocessed(
-                "the connection is closed".to_string(),
-            ));
-        }
-
-        self.state.borrow_mut().reset_connection();
-
-        let remote = match remote {
-            Some(remote) => remote,
-            None => resolve_remote(uri)
-                .map_err(|error| RequestFailure::Unprocessed(error.to_string()))?,
+        let reason = if self.check_idle() {
+            "the connection is closed"
+        } else {
+            "the connection goes away"
         };
 
-        self.connect(uri, remote)
-            .map_err(|error| RequestFailure::Unprocessed(error.to_string()))
+        Err(RequestFailure::Unprocessed(reason.to_string()))
     }
 
-    /// Opens a connection to `remote` for `uri` unless a usable one is open.
-    ///
-    /// Once a client was opened, it leaves every next connection to its
-    /// caller: `start_request` fails with `RequestFailure::Unprocessed`,
-    /// without writing the request, when the connection is closed or goes
-    /// away, even when that is read only as the request starts, and the
-    /// caller opens the next connection with `open`.
     pub fn open(&mut self, uri: &Url, remote: SocketAddr) -> Result<(), RequestFailure> {
-        self.has_opened = true;
+        match self.settle_connection() {
+            Err(_) if self.check_idle() => {
+                self.state.borrow_mut().reset_connection();
 
-        self.settle_connection(uri, Some(remote))
+                self.connect(uri, remote)
+                    .map_err(|error| RequestFailure::Unprocessed(error.to_string()))
+            }
+            settled => settled,
+        }
     }
 
-    /// Starts a request on the open connection.
-    ///
-    /// A client that was never opened connects on its own to the address the
-    /// system resolver gives for `uri` when no usable connection is open.
     pub fn start_request<N, V>(
         &mut self,
         uri: &Url,
@@ -1272,7 +1132,7 @@ impl Client {
             body: request.body,
         };
 
-        self.settle_connection(uri, None)?;
+        self.settle_connection()?;
 
         let mut state = self.state.borrow_mut();
         let exchange_id = state.next_exchange_id;
@@ -1310,6 +1170,7 @@ impl Client {
         self.read_socket()?;
         self.endpoint.on_timeout(Instant::now());
         self.endpoint.resume_verified_handshakes();
+        self.admit_early_data();
         self.endpoint.process_connections()?;
         self.collect_received_sessions();
         self.start_planned_requests()?;
@@ -1362,47 +1223,6 @@ impl Client {
         self.endpoint.process_connections()?;
 
         Ok(())
-    }
-
-    fn wait_outcome(&mut self, exchange_id: u64) -> AnyError<Response> {
-        let deadline = Instant::now() + REQUEST_TIMEOUT;
-
-        loop {
-            if let Err(error) = self.service() {
-                self.state
-                    .borrow_mut()
-                    .fail_exchange(exchange_id, error.to_string());
-            }
-
-            let remaining = deadline.saturating_duration_since(Instant::now());
-
-            if remaining.is_zero() {
-                self.expire_exchange(exchange_id)?;
-            }
-
-            if let Some(outcome) = self.take_outcome(exchange_id) {
-                return outcome.map_err(|failure| Box::new(failure) as Box<dyn std::error::Error>);
-            }
-
-            self.wait(remaining)?;
-        }
-    }
-
-    pub async fn request<N, V>(
-        &mut self,
-        uri: &Url,
-        request: RequestOptions<N, V>,
-    ) -> AnyError<Response>
-    where
-        N: AsRef<str>,
-        V: AsRef<str>,
-    {
-        let exchange_id = self.start_request(uri, request)?;
-        let outcome = self.wait_outcome(exchange_id);
-
-        self.cancel_request(exchange_id);
-
-        outcome
     }
 
     pub fn take_outcome(&mut self, exchange_id: u64) -> Option<Result<Response, RequestFailure>> {
@@ -1459,6 +1279,7 @@ impl Client {
 
 struct ClientHandler {
     state: Rc<RefCell<InternalState>>,
+    receive_buffer: Rc<RefCell<Vec<u8>>>,
 }
 
 impl ClientHandler {
@@ -1469,23 +1290,10 @@ impl ClientHandler {
             .is_none_or(|index| connection.index() == Some(index))
     }
 
-    fn new(state: Rc<RefCell<InternalState>>) -> Self {
-        Self { state }
-    }
-
-    fn ensure_http3_initialized(&self, connection: &mut Connection) {
-        let need_initialize = {
-            let state_ref = self.state.borrow();
-            state_ref.http3.is_none()
-        };
-
-        if !need_initialize {
-            return;
-        }
-
-        if let Ok(h3_config) = create_chromium_http3_config() {
-            self.state.borrow_mut().http3 =
-                Http3Connection::new_with_quic_conn(connection, &h3_config).ok();
+    fn new(state: Rc<RefCell<InternalState>>, receive_buffer: Rc<RefCell<Vec<u8>>>) -> Self {
+        Self {
+            state,
+            receive_buffer,
         }
     }
 
@@ -1534,14 +1342,7 @@ impl ClientHandler {
 }
 
 impl TransportHandler for ClientHandler {
-    fn on_conn_created(&mut self, connection: &mut Connection) {
-        if !self.check_current(connection) || !connection.is_in_early_data() {
-            return;
-        }
-
-        self.ensure_http3_initialized(connection);
-        self.state.borrow_mut().is_connection_ready = true;
-    }
+    fn on_conn_created(&mut self, _: &mut Connection) {}
 
     fn on_conn_closed(&mut self, conn: &mut Connection) {
         if !self.check_current(conn) {
@@ -1572,10 +1373,6 @@ impl TransportHandler for ClientHandler {
                 peer_err.error_code,
                 String::from_utf8_lossy(&peer_err.reason)
             )
-        } else if conn.is_handshake_timeout() {
-            "handshake timeout".to_string()
-        } else if conn.is_idle_timeout() {
-            "idle timeout".to_string()
         } else if conn.is_reset() {
             "stateless reset".to_string()
         } else {
@@ -1625,11 +1422,9 @@ impl TransportHandler for ClientHandler {
             return;
         }
 
-        self.ensure_http3_initialized(connection);
-
         let mut state = self.state.borrow_mut();
 
-        state.is_connection_ready = true;
+        state.admit_requests(connection);
         state.has_completed_handshake = true;
     }
 
@@ -1638,7 +1433,7 @@ impl TransportHandler for ClientHandler {
             return;
         }
 
-        let mut buffer_bytes = vec![0u8; RECEIVE_BUFFER_SIZE];
+        let mut buffer_bytes = self.receive_buffer.borrow_mut();
 
         loop {
             let event = {
@@ -1764,23 +1559,6 @@ fn create_client_tls_config(protocol_options: &ClientProtocolOptions) -> crate::
     }
 }
 
-fn resolve_remote(target: &Url) -> AnyError<SocketAddr> {
-    let port = target.port().unwrap_or(443);
-    let list = target.socket_addrs(|| Some(port))?;
-
-    let mut addr = *list.first().ok_or_else(|| "resolve".to_string())?;
-
-    if addr.is_ipv4() && addr.ip() == Ipv4Addr::UNSPECIFIED {
-        addr.set_ip(Ipv4Addr::LOCALHOST.into());
-    }
-
-    if addr.is_ipv6() && addr.ip() == Ipv6Addr::UNSPECIFIED {
-        addr.set_ip(Ipv6Addr::LOCALHOST.into());
-    }
-
-    Ok(addr)
-}
-
 fn create_chromium_http3_config() -> crate::h3::Result<Http3Config> {
     let mut config = Http3Config::new()?;
 
@@ -1893,159 +1671,443 @@ fn build_response_headers(headers: &[Header]) -> Value {
     Value::Object(header_map.into_iter().collect())
 }
 
-fn status_text(code: u16) -> &'static str {
-    match code {
-        200 => "OK",
-        201 => "Created",
-        202 => "Accepted",
-        204 => "No Content",
-        301 => "Moved Permanently",
-        302 => "Found",
-        304 => "Not Modified",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        409 => "Conflict",
-        415 => "Unsupported Media Type",
-        429 => "Too Many Requests",
-        500 => "Internal Server Error",
-        502 => "Bad Gateway",
-        503 => "Service Unavailable",
-        _ => "",
+struct ClientSocket {
+    socket: EcnSocket,
+    local_address: SocketAddr,
+    token: Token,
+    is_waiting_for_writable: bool,
+}
+
+impl ClientSocket {
+    fn bind(registry: &Registry, local: SocketAddr, token: Token) -> std::io::Result<Self> {
+        let std_socket = std::net::UdpSocket::bind(local)?;
+
+        std_socket.set_nonblocking(true)?;
+
+        let mut udp_socket = UdpSocket::from_std(std_socket);
+
+        registry.register(&mut udp_socket, token, Interest::READABLE)?;
+
+        Ok(Self {
+            local_address: udp_socket.local_addr()?,
+            socket: EcnSocket::create(udp_socket)?,
+            token,
+            is_waiting_for_writable: false,
+        })
+    }
+
+    fn send(
+        &mut self,
+        registry: &Registry,
+        buffer: &[u8],
+        destination: SocketAddr,
+    ) -> std::io::Result<usize> {
+        let result = loop {
+            match self.socket.udp_socket.send_to(buffer, destination) {
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+
+                result => break result,
+            }
+        };
+        let is_blocked = result
+            .as_ref()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock);
+
+        self.wait_for_writable(registry, is_blocked)?;
+
+        result
+    }
+
+    fn wait_for_writable(&mut self, registry: &Registry, is_waiting: bool) -> std::io::Result<()> {
+        if self.is_waiting_for_writable == is_waiting {
+            return Ok(());
+        }
+
+        let interest = if is_waiting {
+            Interest::READABLE | Interest::WRITABLE
+        } else {
+            Interest::READABLE
+        };
+
+        registry.reregister(&mut self.socket.udp_socket, self.token, interest)?;
+        self.is_waiting_for_writable = is_waiting;
+
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct ClientSockets {
+    ipv4: Option<ClientSocket>,
+    ipv6: Option<ClientSocket>,
+}
+
+impl ClientSockets {
+    fn select(&mut self, address: SocketAddr) -> &mut Option<ClientSocket> {
+        if address.is_ipv4() {
+            &mut self.ipv4
+        } else {
+            &mut self.ipv6
+        }
+    }
+
+    fn check_waiting_for_writable(&self) -> bool {
+        [&self.ipv4, &self.ipv6]
+            .into_iter()
+            .flatten()
+            .any(|socket| socket.is_waiting_for_writable)
     }
 }
 
 struct UdpSender {
-    socket_ipv4: Option<Arc<UdpSocket>>,
-    socket_ipv6: Option<Arc<UdpSocket>>,
+    registry: Registry,
+    sockets: RefCell<ClientSockets>,
+    no_buffer_space_retry_count: Cell<u32>,
+    no_buffer_space_retry_time: Cell<Instant>,
+}
+
+impl UdpSender {
+    fn new(registry: Registry) -> Self {
+        Self {
+            registry,
+            sockets: RefCell::new(ClientSockets::default()),
+            no_buffer_space_retry_count: Cell::new(0),
+            no_buffer_space_retry_time: Cell::new(Instant::now()),
+        }
+    }
+
+    fn bind(&self, remote: SocketAddr) -> std::io::Result<SocketAddr> {
+        let (unspecified, token) = if remote.is_ipv4() {
+            (IpAddr::V4(Ipv4Addr::UNSPECIFIED), IPV4_SOCKET_TOKEN)
+        } else {
+            (IpAddr::V6(Ipv6Addr::UNSPECIFIED), IPV6_SOCKET_TOKEN)
+        };
+        let mut sockets = self.sockets.borrow_mut();
+        let socket = sockets.select(remote);
+
+        if let Some(socket) = socket {
+            return Ok(socket.local_address);
+        }
+
+        let local = SocketAddr::new(unspecified, 0);
+
+        Ok(socket
+            .insert(ClientSocket::bind(&self.registry, local, token)?)
+            .local_address)
+    }
+
+    fn send_packet(&self, buffer: &[u8], destination: SocketAddr) -> std::io::Result<usize> {
+        self.sockets
+            .borrow_mut()
+            .select(destination)
+            .as_mut()
+            .ok_or_else(|| std::io::Error::other("no socket of the destination's family"))?
+            .send(&self.registry, buffer, destination)
+    }
+
+    fn settle_send_error(&self, error: std::io::Error, sent_count: usize) -> crate::Result<usize> {
+        let retry_count = self.no_buffer_space_retry_count.get();
+
+        if error.kind() == std::io::ErrorKind::WouldBlock {
+            return Ok(sent_count);
+        }
+
+        if error.raw_os_error() == Some(NO_BUFFER_SPACE_ERROR)
+            && retry_count < NO_BUFFER_SPACE_RETRY_LIMIT
+        {
+            self.no_buffer_space_retry_time
+                .set(Instant::now() + NO_BUFFER_SPACE_FIRST_RETRY_DELAY * (1 << retry_count));
+            self.no_buffer_space_retry_count.set(retry_count + 1);
+
+            return Ok(sent_count);
+        }
+
+        if sent_count > 0 {
+            return Ok(sent_count);
+        }
+
+        self.no_buffer_space_retry_count.set(0);
+
+        if error.raw_os_error() == Some(MESSAGE_TOO_BIG_ERROR) {
+            return Err(crate::Error::MessageTooBig);
+        }
+
+        Err(error.into())
+    }
 }
 
 impl PacketSendHandler for UdpSender {
     fn on_packets_send(&self, packets: &[(Vec<u8>, PacketInfo)]) -> crate::Result<usize> {
-        let mut sent_count = 0;
-        for (buffer, packet_info) in packets {
-            let result = if packet_info.dst.is_ipv4() {
-                if let Some(socket) = &self.socket_ipv4 {
-                    socket.send_to(buffer, packet_info.dst)
-                } else {
-                    Err(std::io::Error::other("no ipv4 socket"))
-                }
-            } else if let Some(socket) = &self.socket_ipv6 {
-                socket.send_to(buffer, packet_info.dst)
-            } else {
-                Err(std::io::Error::other("no ipv6 socket"))
-            };
-
-            match result {
-                Ok(_) => sent_count += 1,
-
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-
-                Err(_) => break,
-            }
+        if Instant::now() < self.no_buffer_space_retry_time.get() {
+            return Ok(0);
         }
 
-        Ok(sent_count)
+        for (sent_count, (buffer, packet_info)) in packets.iter().enumerate() {
+            if let Err(error) = self.send_packet(buffer, packet_info.dst) {
+                return self.settle_send_error(error, sent_count);
+            }
+
+            self.no_buffer_space_retry_count.set(0);
+        }
+
+        Ok(packets.len())
     }
-}
 
-fn bind_udp(local: SocketAddr) -> AnyError<UdpSocket> {
-    let std_socket = std::net::UdpSocket::bind(local)?;
-
-    std_socket.set_nonblocking(true)?;
-
-    Ok(UdpSocket::from_std(std_socket))
-}
-
-fn bind_registered_udp(poll: &Poll, local: SocketAddr, token: Token) -> Option<EcnSocket> {
-    let mut socket = bind_udp(local).ok()?;
-
-    poll.registry()
-        .register(&mut socket, token, Interest::READABLE)
-        .ok()?;
-
-    EcnSocket::create(Arc::new(socket)).ok()
+    fn retry_time(&self) -> Option<Instant> {
+        (!self.sockets.borrow().check_waiting_for_writable())
+            .then(|| self.no_buffer_space_retry_time.get())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
 
-    #[test]
-    fn test_google_request() {
-        futures::executor::block_on(async {
-            let mut client = Client::new(None).unwrap();
-            let request_options: RequestOptions<String, String> = RequestOptions {
-                method: HttpMethod::Get,
-                headers: None,
-                body: None,
-            };
-            let response = client
-                .request(
-                    &Url::parse("https://www.google.com/").unwrap(),
-                    request_options,
-                )
-                .await
-                .unwrap();
+    const CHROME_NO_BUFFER_SPACE_RETRY_DELAYS_MILLISECONDS: [u64; 12] =
+        [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048];
+    const RECEIVE_TIMEOUT: Duration = Duration::from_secs(5);
+    const HELD_RETRY_DELAY: Duration = Duration::from_secs(3600);
+    const REFUSED_PORT: u16 = 443;
+    const OVERSIZED_DATAGRAM_LENGTH: usize = u16::MAX as usize + 1;
 
-            assert!(response.status == 200);
-        });
+    fn build_sender() -> (Poll, UdpSender, std::net::UdpSocket, SocketAddr) {
+        let poll = Poll::new().unwrap();
+        let sender = UdpSender::new(poll.registry().try_clone().unwrap());
+        let receiver =
+            std::net::UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+        let source = sender.bind(receiver.local_addr().unwrap()).unwrap();
+
+        receiver.set_read_timeout(Some(RECEIVE_TIMEOUT)).unwrap();
+
+        (poll, sender, receiver, source)
+    }
+
+    fn build_packet(
+        payload: &[u8],
+        source: SocketAddr,
+        destination: SocketAddr,
+    ) -> (Vec<u8>, PacketInfo) {
+        (
+            payload.to_vec(),
+            PacketInfo {
+                src: source,
+                dst: destination,
+                time: Instant::now(),
+                ecn_codepoint: crate::EcnCodepoint::NotEct,
+            },
+        )
+    }
+
+    fn build_no_buffer_space_error() -> std::io::Error {
+        std::io::Error::from_raw_os_error(NO_BUFFER_SPACE_ERROR)
     }
 
     #[test]
-    fn test_google_request_with_headers() {
-        futures::executor::block_on(async {
-            let mut client = Client::new(None).unwrap();
-            let request_options = RequestOptions {
-                method: HttpMethod::Get,
-                headers: Some(vec![
-                    ("accept", "*/*"),
-                    ("accept-encoding", "gzip, deflate, br, zstd"),
-                    ("accept-language", "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7"),
-                    ("cache-control", "no-cache"),
-                    ("pragma", "no-cache"),
-                    ("priority", "u=0, i"),
-                    (
-                        "sec-ch-ua",
-                        "\"Google Chrome\";v=\"141\", \"Not?A_Brand\";v=\"8\", \"Chromium\";v=\"141\"",
-                    ),
-                    ("sec-ch-ua-arch", "\"x86\""),
-                    ("sec-ch-ua-itness", "\"64\""),
-                    ("sec-ch-ua-full-version", "\"141.0.7390.108\""),
-                    (
-                        "sec-ch-ua-full-version-list",
-                        "Google Chrome;v=\"141.0.7390.108\", Not?A_Brand;v=\"8.0.0.0\", Chromium;v=\"141.0.7390.108\"",
-                    ),
-                    ("sec-ch-ua-moile", "?0"),
-                    ("sec-ch-ua-model", "\"\""),
-                    ("sec-ch-ua-platform", "\"Windows\""),
-                    ("sec-ch-ua-platform-version", "\"19.0.0\""),
-                    ("sec-fetch-dest", "document"),
-                    ("sec-fetch-mode", "navigate"),
-                    ("sec-fetch-site", "same-origin"),
-                    ("sec-fetch-user", "?1"),
-                    ("upgrade-insecure-requests", "1"),
-                    (
-                        "user-agent",
-                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36",
-                    ),
-                ]),
-                body: None,
-            };
+    fn no_buffer_space_is_retried_twelve_times_with_doubling_delays_before_the_write_fails() {
+        let (_, sender, ..) = build_sender();
+        let retry_limit = CHROME_NO_BUFFER_SPACE_RETRY_DELAYS_MILLISECONDS.len();
+        let attempts: Vec<(Option<usize>, Duration, Duration)> = (0..=retry_limit)
+            .map(|_| {
+                let before = Instant::now();
+                let result = sender.settle_send_error(build_no_buffer_space_error(), 0);
+                let after = Instant::now();
+                let retry_time = sender.no_buffer_space_retry_time.get();
 
-            let response = client
-                .request(
-                    &Url::parse("https://www.google.com/").unwrap(),
-                    request_options,
+                (
+                    result.ok(),
+                    retry_time.saturating_duration_since(after),
+                    retry_time.saturating_duration_since(before),
                 )
-                .await
-                .unwrap();
+            })
+            .collect();
+        let (retries, failure) = attempts.split_at(retry_limit);
+        let are_retries_scheduled = retries
+            .iter()
+            .zip(CHROME_NO_BUFFER_SPACE_RETRY_DELAYS_MILLISECONDS)
+            .all(|((result, shortest, longest), milliseconds)| {
+                let delay = Duration::from_millis(milliseconds);
 
-            assert!(response.status == 200);
-        });
+                *result == Some(0) && *shortest <= delay && delay <= *longest
+            });
+
+        assert_eq!(
+            (
+                are_retries_scheduled,
+                failure.first().map(|(result, ..)| *result),
+                sender.no_buffer_space_retry_count.get()
+            ),
+            (true, Some(None), 0),
+            "QuicChromiumPacketWriter retries ERR_NO_BUFFER_SPACE after 1 << retry_count milliseconds up to kMaxRetries, 12 times, and then reports the write error and starts counting again"
+        );
+    }
+
+    #[test]
+    fn a_datagram_waits_out_a_no_buffer_space_retry_and_a_sent_datagram_clears_the_retries() {
+        let (_, sender, receiver, source) = build_sender();
+        let destination = receiver.local_addr().unwrap();
+        let mut buffer = [0; 16];
+
+        sender
+            .settle_send_error(build_no_buffer_space_error(), 0)
+            .unwrap();
+        sender
+            .no_buffer_space_retry_time
+            .set(Instant::now() + HELD_RETRY_DELAY);
+
+        let held = sender.on_packets_send(&[build_packet(b"held", source, destination)]);
+
+        sender.no_buffer_space_retry_time.set(Instant::now());
+
+        let sent = sender.on_packets_send(&[build_packet(b"sent", source, destination)]);
+        let received = receiver
+            .recv(&mut buffer)
+            .map(|length| buffer[..length].to_vec())
+            .ok();
+
+        assert_eq!(
+            (
+                held.ok(),
+                sent.ok(),
+                received,
+                sender.no_buffer_space_retry_count.get()
+            ),
+            (Some(0), Some(1), Some(b"sent".to_vec()), 0),
+            "a write waits for the retry timer of ERR_NO_BUFFER_SPACE without touching the socket, and a completed write resets the retry count as QuicChromiumPacketWriter::OnWriteComplete does"
+        );
+    }
+
+    #[test]
+    fn only_an_error_on_the_first_datagram_of_a_send_other_than_would_block_is_a_write_error() {
+        let (_, sender, ..) = build_sender();
+        let would_block = sender.settle_send_error(std::io::ErrorKind::WouldBlock.into(), 0);
+        let after_sent = sender.settle_send_error(std::io::ErrorKind::PermissionDenied.into(), 1);
+        let first = sender.settle_send_error(std::io::ErrorKind::PermissionDenied.into(), 0);
+
+        assert_eq!(
+            (
+                would_block.ok(),
+                after_sent.ok(),
+                matches!(first, Err(crate::Error::IoError(_)))
+            ),
+            (Some(0), Some(1), true),
+            "a socket that would block holds the datagram as ERR_IO_PENDING does, the datagrams sent before an error count as sent and the failed one is tried again at the head of the next send, and an error on that one is the write error"
+        );
+    }
+
+    #[test]
+    fn a_blocked_socket_wakes_the_wait_once_writable_and_its_next_datagram_stops_the_wakes() {
+        let (mut poll, sender, receiver, source) = build_sender();
+        let destination = receiver.local_addr().unwrap();
+        let mut events = Events::with_capacity(POLL_EVENT_CAPACITY);
+        let mut check_woken = |timeout| {
+            poll.poll(&mut events, Some(timeout)).unwrap();
+            events
+                .iter()
+                .any(|event| event.token() == IPV4_SOCKET_TOKEN && event.is_writable())
+        };
+
+        sender
+            .sockets
+            .borrow_mut()
+            .select(destination)
+            .as_mut()
+            .unwrap()
+            .wait_for_writable(&sender.registry, true)
+            .unwrap();
+
+        let blocked_retry_time = sender.retry_time();
+        let is_woken = check_woken(RECEIVE_TIMEOUT);
+        let sent = sender.on_packets_send(&[build_packet(b"sent", source, destination)]);
+        let is_woken_after_sent = check_woken(Duration::ZERO);
+
+        assert_eq!(
+            (
+                blocked_retry_time,
+                is_woken,
+                sent.ok(),
+                is_woken_after_sent,
+                sender.retry_time().is_some()
+            ),
+            (None, true, Some(1), false, true),
+            "QuicChromiumPacketWriter answers ERR_IO_PENDING by waiting for the socket's write callback instead of a timer, so a blocked socket asks the poll for writability and sets no retry time, and the next completed write stops asking, so the wait neither spins nor misses the socket draining"
+        );
+    }
+
+    #[test]
+    fn a_datagram_the_system_refuses_is_a_write_error() {
+        let (_, sender, _, source) = build_sender();
+        let broadcast = SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), REFUSED_PORT);
+        let refused = sender.on_packets_send(&[build_packet(b"refused", source, broadcast)]);
+
+        assert!(
+            matches!(refused, Err(crate::Error::IoError(_))),
+            "a datagram to the broadcast address from a socket without SO_BROADCAST fails with EACCES or WSAEACCES on every system, which is reported instead of being held as a would-block, got {refused:?}"
+        );
+    }
+
+    #[test]
+    fn a_datagram_longer_than_udp_carries_is_a_message_too_big_write_error() {
+        let (_, sender, receiver, source) = build_sender();
+        let destination = receiver.local_addr().unwrap();
+        let oversized = vec![0; OVERSIZED_DATAGRAM_LENGTH];
+        let alone = sender.on_packets_send(&[build_packet(&oversized, source, destination)]);
+        let behind_sent = sender.on_packets_send(&[
+            build_packet(b"sent", source, destination),
+            build_packet(&oversized, source, destination),
+        ]);
+
+        assert_eq!(
+            (alone, behind_sent),
+            (Err(crate::Error::MessageTooBig), Ok(1)),
+            "a datagram the system refuses as too long, with EMSGSIZE or WSAEMSGSIZE on every system, is ERR_MSG_TOO_BIG to QuicChromiumPacketWriter and the message-too-big write error QuicConnection answers with a CONNECTION_CLOSE, while the datagrams sent before it count as sent"
+        );
+    }
+
+    #[test]
+    fn a_connection_whose_datagram_the_system_refuses_closes_at_once_and_holds_nothing() {
+        let mut client = Client::new(None).unwrap();
+        let url = Url::parse("https://example.com/").unwrap();
+
+        client
+            .open(
+                &url,
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), REFUSED_PORT),
+            )
+            .unwrap();
+
+        let started =
+            client.start_request(&url, RequestOptions::<String, String>::new(HttpMethod::Get));
+
+        client.service().unwrap();
+
+        assert_eq!(
+            (started, client.check_open(), client.endpoint.timeout()),
+            (
+                Err(RequestFailure::Unprocessed(
+                    "the connection is closed".to_string()
+                )),
+                false,
+                None
+            ),
+            "QuicConnection::OnWriteError closes the connection at the first failed write so the request is returned unwritten and nothing is left queued or timed, instead of the datagram being retried every millisecond until the handshake times out"
+        );
+    }
+
+    #[test]
+    fn a_default_client_uses_cubic_with_the_windows_and_pacing_of_the_quiche_default_sender() {
+        let client = Client::new(None).unwrap();
+        let recovery = &client.config.recovery;
+
+        assert_eq!(
+            (
+                recovery.congestion_control_algorithm,
+                recovery.initial_congestion_window,
+                recovery.min_congestion_window,
+                recovery.enable_pacing,
+            ),
+            (CongestionControlAlgorithm::Cubic, 32, 2, true),
+            "QuicConnection takes GetDefaultCongestionControlType, which is kCubicBytes while quic_default_to_bbr and quic_default_to_bbr_v2 keep their external value false, and TcpCubicSenderBytes starts at kInitialCongestionWindow 32 segments with kDefaultMinimumCongestionWindow 2 segments, paced by PacingSender"
+        );
     }
 
     #[test]
@@ -2150,106 +2212,6 @@ mod tests {
             ]
         );
     }
-
-    #[test]
-    fn test_response_body_text_plain_utf8() {
-        let body = b"hello world".to_vec();
-        let response = Response {
-            status: 200,
-            status_text: "OK".into(),
-            headers: json!({"content-type": "text/plain"}),
-            body,
-        };
-
-        assert_eq!(response.body_text(), "hello world");
-    }
-
-    #[test]
-    fn test_response_body_text_gzip() {
-        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-
-        encoder.write_all(b"hello gzip").unwrap();
-
-        let body = encoder.finish().unwrap();
-        let response = Response {
-            status: 200,
-            status_text: "OK".into(),
-            headers: json!({"content-encoding": "gzip"}),
-            body,
-        };
-
-        assert_eq!(response.body_text(), "hello gzip");
-    }
-
-    #[test]
-    fn test_response_body_text_deflate() {
-        let mut encoder =
-            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
-
-        encoder.write_all(b"hello deflate").unwrap();
-
-        let body = encoder.finish().unwrap();
-        let response = Response {
-            status: 200,
-            status_text: "OK".into(),
-            headers: json!({"content-encoding": "deflate"}),
-            body,
-        };
-
-        assert_eq!(response.body_text(), "hello deflate");
-    }
-
-    #[test]
-    fn test_response_body_text_brotli() {
-        let mut compressed = Vec::new();
-
-        {
-            let mut writer = brotli::CompressorWriter::new(&mut compressed, 4096, 5, 22);
-            writer.write_all(b"hello br").unwrap();
-        }
-
-        let response = Response {
-            status: 200,
-            status_text: "OK".into(),
-            headers: json!({"content-encoding": "br"}),
-            body: compressed,
-        };
-
-        assert_eq!(response.body_text(), "hello br");
-    }
-
-    #[test]
-    fn test_response_body_text_zstd() {
-        let body = zstd::stream::encode_all(&b"hello zstd"[..], 0).unwrap();
-        let response = Response {
-            status: 200,
-            status_text: "OK".into(),
-            headers: json!({"content-encoding": "zstd"}),
-            body,
-        };
-
-        assert_eq!(response.body_text(), "hello zstd");
-    }
-
-    #[test]
-    fn test_resolve_remote_unspecified_ipv4() {
-        let url = Url::parse("https://0.0.0.0/").unwrap();
-        let address = resolve_remote(&url).unwrap();
-
-        assert!(address.is_ipv4());
-        assert_eq!(address.ip(), Ipv4Addr::LOCALHOST);
-        assert_eq!(address.port(), 443);
-    }
-
-    #[test]
-    fn test_resolve_remote_unspecified_ipv6() {
-        let url = Url::parse("https://[::]/").unwrap();
-        let address = resolve_remote(&url).unwrap();
-
-        assert!(address.is_ipv6());
-        assert_eq!(address.ip(), Ipv6Addr::LOCALHOST);
-        assert_eq!(address.port(), 443);
-    }
 }
 
 #[cfg(test)]
@@ -2280,7 +2242,9 @@ mod loopback_tests {
     const ANSWER_BEFORE_BODY_DELAY: Duration = Duration::from_millis(100);
     const ANSWER_BEFORE_BODY: &[u8] = b"too large";
     const PAYLOAD_TOO_LARGE_STATUS: u16 = 413;
-    const SERVER_CLOSE_WAIT: Duration = Duration::from_millis(300);
+    const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+    const LOCAL_CLOSE_ERROR_CODE: u64 = 0xa;
+    const LOCAL_CLOSE_REASON: &str = "protocol violation";
 
     static ANSWERED_PATHS: std::sync::LazyLock<Mutex<std::collections::HashMap<String, usize>>> =
         std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
@@ -2301,7 +2265,6 @@ mod loopback_tests {
     enum Departure {
         Stays,
         GoesAwayAfterAccepting,
-        ClosesAfterAnswering,
     }
 
     fn serve_with_early_data<F: Future<Output = ()> + Send + 'static>(
@@ -2486,6 +2449,28 @@ mod loopback_tests {
         }
     }
 
+    async fn serve_requests(connection: quinn::Connection, departure: Departure) {
+        let Ok(mut http3) =
+            h3::server::Connection::<_, Bytes>::new(h3_quinn::Connection::new(connection)).await
+        else {
+            return;
+        };
+
+        while let Ok(Some(resolver)) = http3.accept().await {
+            if departure == Departure::GoesAwayAfterAccepting {
+                let _ = http3.shutdown(1).await;
+            }
+
+            tokio::spawn(async move {
+                if let Ok((request, stream)) = resolver.resolve_request().await {
+                    answer_request(request, stream).await;
+                }
+            });
+        }
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+
     async fn serve_connections(endpoint: quinn::Endpoint, departure: Departure) {
         let mut connections = 0;
 
@@ -2499,37 +2484,9 @@ mod loopback_tests {
             };
 
             tokio::spawn(async move {
-                let Ok(connection) = incoming.await else {
-                    return;
-                };
-                let closer = connection.clone();
-                let Ok(mut http3) =
-                    h3::server::Connection::<_, Bytes>::new(h3_quinn::Connection::new(connection))
-                        .await
-                else {
-                    return;
-                };
-
-                while let Ok(Some(resolver)) = http3.accept().await {
-                    let closer = closer.clone();
-
-                    if departure == Departure::GoesAwayAfterAccepting {
-                        let _ = http3.shutdown(1).await;
-                    }
-
-                    tokio::spawn(async move {
-                        if let Ok((request, stream)) = resolver.resolve_request().await {
-                            answer_request(request, stream).await;
-                        }
-
-                        if departure == Departure::ClosesAfterAnswering {
-                            tokio::time::sleep(Duration::from_millis(100)).await;
-                            closer.close(0u32.into(), b"done");
-                        }
-                    });
+                if let Ok(connection) = incoming.await {
+                    serve_requests(connection, departure).await;
                 }
-
-                tokio::time::sleep(Duration::from_secs(1)).await;
             });
         }
     }
@@ -2538,6 +2495,48 @@ mod loopback_tests {
         serve(stream_window, move |endpoint| {
             serve_connections(endpoint, departure)
         })
+    }
+
+    struct ServerCloser {
+        requests: std::sync::mpsc::Sender<()>,
+        confirmations: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl ServerCloser {
+        fn close_connection(&self) {
+            self.requests.send(()).unwrap();
+            self.confirmations
+                .recv_timeout(VERIFICATION_DEADLINE)
+                .unwrap();
+        }
+    }
+
+    fn serve_loopback_closing_on_request() -> (Loopback, ServerCloser) {
+        let (requests, requested) = std::sync::mpsc::channel();
+        let (confirms, confirmations) = std::sync::mpsc::channel();
+        let loopback = serve(1 << 20, move |endpoint| async move {
+            if let Some(incoming) = endpoint.accept().await
+                && let Ok(connection) = incoming.await
+            {
+                tokio::spawn(serve_requests(connection.clone(), Departure::Stays));
+
+                if let Ok(Ok(())) = tokio::task::spawn_blocking(move || requested.recv()).await {
+                    connection.close(0u32.into(), b"done");
+                    endpoint.wait_idle().await;
+                    let _ = confirms.send(());
+                }
+            }
+
+            serve_connections(endpoint, Departure::Stays).await;
+        });
+
+        (
+            loopback,
+            ServerCloser {
+                requests,
+                confirmations,
+            },
+        )
     }
 
     fn serve_loopback(stream_window: u32) -> Loopback {
@@ -2839,17 +2838,46 @@ mod loopback_tests {
             .and_then(|error| error.downcast_ref::<RequestFailure>().cloned())
     }
 
+    fn complete_request<N: AsRef<str>, V: AsRef<str>>(
+        client: &mut Client,
+        address: SocketAddr,
+        path: &str,
+        options: RequestOptions<N, V>,
+    ) -> AnyError<Response> {
+        let url = Url::parse(&format!("https://127.0.0.1:{}{path}", address.port())).unwrap();
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+
+        client.open(&url, address)?;
+
+        let exchange_id = client.start_request(&url, options)?;
+
+        loop {
+            if let Err(error) = client.service() {
+                client.fail_requests(&error.to_string());
+            }
+
+            if let Some(outcome) = client.take_outcome(exchange_id) {
+                return Ok(outcome?);
+            }
+
+            let remaining = deadline.saturating_duration_since(Instant::now());
+
+            if remaining.is_zero() {
+                client.cancel_request(exchange_id);
+
+                return Err("request timeout".into());
+            }
+
+            client.wait(remaining)?;
+        }
+    }
+
     fn request_loopback(
         client: &mut Client,
         loopback: &Loopback,
         path: &str,
         body: Option<Vec<u8>>,
     ) -> AnyError<Response> {
-        let url = Url::parse(&format!(
-            "https://127.0.0.1:{}{path}",
-            loopback.address.port()
-        ))
-        .unwrap();
         let options: RequestOptions<String, String> = RequestOptions {
             method: if body.is_some() {
                 HttpMethod::Post
@@ -2860,7 +2888,7 @@ mod loopback_tests {
             body,
         };
 
-        futures::executor::block_on(client.request(&url, options))
+        complete_request(client, loopback.address, path, options)
     }
 
     fn build_trusting_client(loopback: &Loopback) -> Client {
@@ -2872,7 +2900,6 @@ mod loopback_tests {
     }
 
     fn request_probe(client: &mut Client, loopback: &Loopback, padding: Option<&str>) -> Vec<u8> {
-        let url = Url::parse(&format!("https://127.0.0.1:{}/", loopback.address.port())).unwrap();
         let mut headers = vec![(PROBE_HEADER_NAME, PROBE_HEADER_VALUE)];
         headers.extend(padding.map(|padding| (PADDING_HEADER_NAME, padding)));
         let options = RequestOptions {
@@ -2881,7 +2908,7 @@ mod loopback_tests {
             body: None,
         };
 
-        futures::executor::block_on(client.request(&url, options))
+        complete_request(client, loopback.address, "/", options)
             .unwrap()
             .body
     }
@@ -2889,7 +2916,12 @@ mod loopback_tests {
     const CLIENT_DATAGRAM_LIMIT: usize = 1250;
     const ACKNOWLEDGEMENT_PACKET_LIMIT: usize = 60;
     const RELAY_READ_TIMEOUT: Duration = Duration::from_millis(50);
-    const RELAY_DELAY: Duration = Duration::from_millis(20);
+    // The path's delay keeps the probe timeout, which follows the round trip time, above the
+    // time the server takes to compute its handshake flight.
+    const RELAY_SERVER_DATAGRAM_DELAY: Duration = Duration::from_millis(20);
+    const CLIENT_HELLO_DATAGRAMS: usize = 2;
+    const CONTROL_STREAM_FLIGHT_DATAGRAMS: usize = 3;
+    const EARLY_REQUEST_FLIGHT_DATAGRAMS: usize = 4;
     const LONG_HEADER_BIT: u8 = 0x80;
     const LONG_PACKET_TYPE_MASK: u8 = 0x30;
     const INITIAL_PACKET_TYPE: u8 = 0x00;
@@ -2969,7 +3001,15 @@ mod loopback_tests {
         (offset == datagram.len()).then_some(packets)
     }
 
-    fn relay_to(server: SocketAddr) -> Relay {
+    fn find_releasable(recorded: usize, first_flight_length: usize) -> std::ops::Range<usize> {
+        match recorded.cmp(&first_flight_length) {
+            std::cmp::Ordering::Less => recorded..recorded,
+            std::cmp::Ordering::Equal => 0..recorded,
+            std::cmp::Ordering::Greater => recorded - 1..recorded,
+        }
+    }
+
+    fn relay_to(server: SocketAddr, first_flight_length: usize) -> Relay {
         let socket =
             std::net::UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
         let address = socket.local_addr().unwrap();
@@ -2979,8 +3019,19 @@ mod loopback_tests {
         let stop = is_stopped.clone();
         let is_server_muted = Arc::new(AtomicBool::new(false));
         let mute = is_server_muted.clone();
+        let delivery = socket.try_clone().unwrap();
+        let (delayed, due) = std::sync::mpsc::channel::<(Instant, SocketAddr, Vec<u8>)>();
 
         socket.set_read_timeout(Some(RELAY_READ_TIMEOUT)).unwrap();
+        std::thread::spawn(move || {
+            for (due_time, client, datagram) in due {
+                std::thread::sleep(due_time.saturating_duration_since(Instant::now()));
+
+                if !mute.load(Ordering::SeqCst) {
+                    let _ = delivery.send_to(&datagram, client);
+                }
+            }
+        });
         std::thread::spawn(move || {
             let mut buffer = vec![0u8; RECEIVE_BUFFER_SIZE];
             let mut client = None;
@@ -2991,19 +3042,20 @@ mod loopback_tests {
                 };
 
                 if source == server {
-                    if let Some(client) = client
-                        && !mute.load(Ordering::SeqCst)
-                    {
-                        let _ = socket.send_to(&buffer[..length], client);
+                    if let Some(client) = client {
+                        let due_time = Instant::now() + RELAY_SERVER_DATAGRAM_DELAY;
+                        let _ = delayed.send((due_time, client, buffer[..length].to_vec()));
                     }
 
                     continue;
                 }
 
                 client = Some(source);
-                record.lock().unwrap().push(buffer[..length].to_vec());
-                std::thread::sleep(RELAY_DELAY);
-                let _ = socket.send_to(&buffer[..length], server);
+                let mut datagrams = record.lock().unwrap();
+                datagrams.push(buffer[..length].to_vec());
+                for datagram in &datagrams[find_releasable(datagrams.len(), first_flight_length)] {
+                    let _ = socket.send_to(datagram, server);
+                }
             }
         });
 
@@ -3016,16 +3068,15 @@ mod loopback_tests {
     }
 
     fn request_address(client: &mut Client, address: SocketAddr, path: &str) -> AnyError<Response> {
-        let url = Url::parse(&format!("https://127.0.0.1:{}{path}", address.port())).unwrap();
         let options: RequestOptions<String, String> = RequestOptions::new(HttpMethod::Get);
 
-        futures::executor::block_on(client.request(&url, options))
+        complete_request(client, address, path, options)
     }
 
     #[test]
     fn a_full_handshake_acknowledges_the_server_flight_before_its_finished_as_chrome_does() {
         let loopback = serve_loopback(1 << 20);
-        let relay = relay_to(loopback.address);
+        let relay = relay_to(loopback.address, CLIENT_HELLO_DATAGRAMS);
         let mut client = build_trusting_client(&loopback);
         let status = request_address(&mut client, relay.address, "/")
             .map(|response| response.status)
@@ -3087,7 +3138,7 @@ mod loopback_tests {
             .ok();
         let sessions = first.take_received_sessions();
         let smoothed_rtt = first.read_smoothed_rtt();
-        let was_first_resumed = first.check_resumed();
+        let was_first_resumed = check_resumed(&mut first);
         let mut next = build_trusting_client(&loopback);
 
         next.set_resumption(sessions.last().cloned(), first.take_address_token());
@@ -3106,7 +3157,7 @@ mod loopback_tests {
                 was_first_resumed,
                 sessions.is_empty(),
                 next_status,
-                next.check_resumed()
+                check_resumed(&mut next)
             ),
             (Some(200), false, false, Some(200), true),
             "the tickets a connection received resume a later connection made by another client, as Chrome's session cache outlives the session"
@@ -3169,6 +3220,14 @@ mod loopback_tests {
             .collect()
     }
 
+    fn check_resumed(client: &mut Client) -> bool {
+        let index = client.state.borrow().current_connection_index;
+
+        index
+            .and_then(|index| client.endpoint.conn_get_mut(index))
+            .is_some_and(|connection| connection.is_resumed())
+    }
+
     fn check_early_data_accepted(client: &mut Client) -> bool {
         let index = client.state.borrow().current_connection_index;
 
@@ -3191,7 +3250,7 @@ mod loopback_tests {
     {
         let loopback = serve_loopback_with_early_data();
         let sessions = take_sessions_from(&loopback);
-        let relay = relay_to(loopback.address);
+        let relay = relay_to(loopback.address, EARLY_REQUEST_FLIGHT_DATAGRAMS);
         let mut client = build_trusting_client(&loopback);
         let path = "/early-data/accepted";
 
@@ -3239,11 +3298,55 @@ mod loopback_tests {
     }
 
     #[test]
+    fn a_resumed_connection_keeps_its_request_in_0_rtt_after_asynchronous_verification() {
+        let loopback = serve_loopback_with_early_data();
+        let sessions = take_sessions_from(&loopback);
+        let relay = relay_to(loopback.address, EARLY_REQUEST_FLIGHT_DATAGRAMS);
+        let mut client = Client::new(Some(ClientProtocolOptions {
+            asynchronous_certificate_verifier: Some(Arc::new(|_chain, verification| {
+                std::thread::spawn(move || verification.complete(true));
+            })),
+            ..Default::default()
+        }))
+        .unwrap();
+        let path = "/early-data/verified";
+
+        client.set_resumption(sessions.last().cloned(), None);
+
+        let status = request_address(&mut client, relay.address, path)
+            .map(|response| response.status)
+            .ok();
+        let kinds = list_kinds(&read_shapes(&relay));
+
+        assert_eq!(
+            (
+                status,
+                check_early_data_accepted(&mut client),
+                count_answers(path)
+            ),
+            (Some(200), true, 1)
+        );
+        assert_eq!(
+            kinds.get(..5),
+            Some(
+                &[
+                    vec![WirePacket::Initial],
+                    vec![WirePacket::Initial],
+                    vec![WirePacket::ZeroRtt],
+                    vec![WirePacket::ZeroRtt],
+                    vec![WirePacket::Handshake],
+                ][..]
+            ),
+            "a resumed handshake enters early data only once the certificate of its session was verified again, so a verifier that answers from another thread delays the control stream and the request and keeps both in 0-RTT, got {kinds:?}"
+        );
+    }
+
+    #[test]
     fn a_connection_opened_before_its_request_sends_the_request_in_0_rtt_after_its_control_stream()
     {
         let loopback = serve_loopback_with_early_data();
         let sessions = take_sessions_from(&loopback);
-        let relay = relay_to(loopback.address);
+        let relay = relay_to(loopback.address, EARLY_REQUEST_FLIGHT_DATAGRAMS);
         let mut client = build_trusting_client(&loopback);
         let path = "/early-data/opened";
         let url = Url::parse(&format!("https://127.0.0.1:{}{path}", relay.address.port())).unwrap();
@@ -3286,7 +3389,7 @@ mod loopback_tests {
     fn a_connection_that_requires_confirmation_sends_only_its_control_stream_in_0_rtt() {
         let loopback = serve_loopback_with_early_data();
         let sessions = take_sessions_from(&loopback);
-        let relay = relay_to(loopback.address);
+        let relay = relay_to(loopback.address, CONTROL_STREAM_FLIGHT_DATAGRAMS);
         let mut client = build_trusting_client(&loopback);
         let path = "/early-data/confirmed";
 
@@ -3318,7 +3421,7 @@ mod loopback_tests {
         let issuer = serve_loopback_with_early_data();
         let sessions = take_sessions_from(&issuer);
         let rejecting = serve_loopback_with_early_data();
-        let relay = relay_to(rejecting.address);
+        let relay = relay_to(rejecting.address, EARLY_REQUEST_FLIGHT_DATAGRAMS);
         let mut client = build_trusting_client(&rejecting);
         let path = "/early-data/rejected";
         let kept = sessions.first().cloned().unwrap();
@@ -3392,13 +3495,55 @@ mod loopback_tests {
     }
 
     #[test]
+    fn a_0_rtt_request_to_a_server_that_never_answers_ends_at_the_idle_timeout_before_the_handshake()
+     {
+        let loopback = serve_loopback_with_early_data();
+        let sessions = take_sessions_from(&loopback);
+        let silent =
+            std::net::UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+        let mut client = Client::new(Some(ClientProtocolOptions {
+            root_certificates: Some(loopback.roots.path().to_string_lossy().into_owned()),
+            idle_timeout_before_handshake: Some(2000),
+            ..Default::default()
+        }))
+        .unwrap();
+
+        client.set_resumption(sessions.last().cloned(), None);
+
+        let started = Instant::now();
+        let is_failed = request_address(
+            &mut client,
+            silent.local_addr().unwrap(),
+            "/early-data/unanswered",
+        )
+        .is_err();
+        let elapsed = started.elapsed();
+        let mut datagram = [0; 1500];
+        let mut has_zero_rtt = false;
+
+        silent.set_read_timeout(Some(RELAY_READ_TIMEOUT)).unwrap();
+
+        while let Ok(length) = silent.recv(&mut datagram) {
+            has_zero_rtt |= read_wire_packets(&datagram[..length])
+                .unwrap_or_default()
+                .iter()
+                .any(|(kind, _)| *kind == WirePacket::ZeroRtt);
+        }
+
+        assert!(
+            is_failed && has_zero_rtt && elapsed < Duration::from_secs(5),
+            "QuicConfig::ProcessTransportParameters leaves negotiated_ false for the parameters of a resumed session, so QuicConnection::SetFromConfig keeps the timeouts before the handshake until the handshake completes, 0-RTT data included, got {elapsed:?}"
+        );
+    }
+
+    #[test]
     fn a_ticket_copied_without_early_data_by_a_client_without_a_connection_resumes_without_0_rtt() {
         let loopback = serve_loopback_with_early_data();
         let sessions = take_sessions_from(&loopback);
         let original = sessions.last().cloned().unwrap();
         let mut copier = build_trusting_client(&loopback);
         let copied = copier.copy_session_without_early_data(&original).unwrap();
-        let relay = relay_to(loopback.address);
+        let relay = relay_to(loopback.address, CLIENT_HELLO_DATAGRAMS);
         let mut client = build_trusting_client(&loopback);
 
         client.set_resumption(Some(copied.clone()), None);
@@ -3411,7 +3556,7 @@ mod loopback_tests {
         assert_eq!(
             (
                 status,
-                client.check_resumed(),
+                check_resumed(&mut client),
                 copied == original,
                 list_zero_rtt_lengths(&shapes)
             ),
@@ -3453,6 +3598,9 @@ mod loopback_tests {
         let loopback = serve_loopback(1 << 20);
         let mut client = build_trusting_client(&loopback);
         let url = Url::parse(&format!("https://127.0.0.1:{}/", loopback.address.port())).unwrap();
+
+        client.open(&url, loopback.address).unwrap();
+
         let first = client
             .start_request(&url, RequestOptions::new(HttpMethod::Get))
             .unwrap();
@@ -3486,6 +3634,9 @@ mod loopback_tests {
         let loopback = serve_loopback(1 << 20);
         let mut client = build_trusting_client(&loopback);
         let url = Url::parse(&format!("https://127.0.0.1:{}/", loopback.address.port())).unwrap();
+
+        client.open(&url, loopback.address).unwrap();
+
         let cancelled = client
             .start_request(&url, RequestOptions::new(HttpMethod::Get))
             .unwrap();
@@ -3504,6 +3655,94 @@ mod loopback_tests {
         );
     }
 
+    type ResetCodes = (Option<u64>, Option<u64>);
+
+    fn serve_reset_recorder(
+        answer: Vec<u8>,
+    ) -> (
+        Loopback,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Receiver<ResetCodes>,
+    ) {
+        let (heads, head) = std::sync::mpsc::channel();
+        let (resets, reset) = std::sync::mpsc::channel();
+        let loopback = serve(1 << 20, move |endpoint| async move {
+            if let Some(incoming) = endpoint.accept().await
+                && let Ok(connection) = incoming.await
+                && let Ok((mut send, mut receive)) = connection.accept_bi().await
+                && read_headers_frame(&mut receive).await.is_some()
+                && send.write_all(&answer).await.is_ok()
+            {
+                let _ = heads.send(());
+                let stopped = send.stopped().await.ok().flatten();
+                let received = receive.received_reset().await.ok().flatten();
+                let codes = (stopped.map(u64::from), received.map(u64::from));
+                let _ = resets.send(codes);
+
+                connection.closed().await;
+            }
+        });
+
+        (loopback, head, reset)
+    }
+
+    fn start_get(client: &mut Client, loopback: &Loopback) -> u64 {
+        let url = Url::parse(&format!("https://127.0.0.1:{}/", loopback.address.port())).unwrap();
+
+        client.open(&url, loopback.address).unwrap();
+        client
+            .start_request(&url, RequestOptions::new(HttpMethod::Get))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_cancelled_request_stops_and_resets_its_fully_sent_stream_at_the_size_it_sent() {
+        let (loopback, head, reset) = serve_reset_recorder(Vec::new());
+        let mut client = build_trusting_client(&loopback);
+        let cancelled = start_get(&mut client, &loopback);
+
+        receive_while_serving(&mut client, &head);
+        client.cancel_request(cancelled);
+
+        let cancelled_code = Some(Http3Error::RequestCancelled.to_wire());
+
+        assert_eq!(
+            receive_while_serving(&mut client, &reset),
+            (cancelled_code, cancelled_code),
+            "a request whose HEADERS and FIN were all sent is cancelled with STOP_SENDING and a RESET_STREAM whose final size equals the bytes sent, as QuicStream::ResetWithError sends both through MaybeSendStopSending and MaybeSendRstStream with stream_bytes_written; a wrong final size closes the server connection with FINAL_SIZE_ERROR instead"
+        );
+    }
+
+    #[test]
+    fn a_field_section_past_the_local_limit_resets_its_stream_and_keeps_the_connection() {
+        let padding = vec![b'a'; CHROMIUM_MAX_FIELD_SECTION_SIZE as usize];
+        let fields = [Header::new(PADDING_HEADER_NAME.as_bytes(), &padding)];
+        let field_section = QpackEncoder::new().encode(0, &fields).unwrap();
+        let mut answer = vec![0; field_section.len() + FRAME_BUFFER_LENGTH];
+        let length = Http3Frame::Headers { field_section }
+            .encode(&mut answer)
+            .unwrap();
+
+        answer.truncate(length);
+
+        let (loopback, _, reset) = serve_reset_recorder(answer);
+        let mut client = build_trusting_client(&loopback);
+        let refused = start_get(&mut client, &loopback);
+        let codes = receive_while_serving(&mut client, &reset);
+        let refusal = client.take_outcome(refused);
+        let excessive_load = Some(Http3Error::ExcessiveLoad.to_wire());
+
+        assert_eq!(
+            (
+                codes,
+                refusal.map(|outcome| outcome.is_err()),
+                client.check_usable(),
+            ),
+            ((excessive_load, excessive_load), Some(true), true),
+            "a response field section larger than SETTINGS_MAX_FIELD_SECTION_SIZE fails its request alone, as QuicSpdyStream::OnHeadersTooLarge resets the stream with QUIC_HEADERS_TOO_LARGE, which RstStreamErrorCodeToIetfResetStreamErrorCode sends as H3_EXCESSIVE_LOAD in STOP_SENDING and RESET_STREAM"
+        );
+    }
+
     #[test]
     fn a_closed_connection_sends_its_transport_error_and_reason_once() {
         let (closings, closed) = std::sync::mpsc::channel();
@@ -3518,6 +3757,7 @@ mod loopback_tests {
         let without_connection = client.close(0, b"70:net error").is_ok();
         let url = Url::parse(&format!("https://127.0.0.1:{}/", loopback.address.port())).unwrap();
 
+        client.open(&url, loopback.address).unwrap();
         client
             .start_request(&url, RequestOptions::new(HttpMethod::Get))
             .unwrap();
@@ -3564,6 +3804,56 @@ mod loopback_tests {
     }
 
     #[test]
+    fn a_local_close_fails_the_open_requests_in_the_service_that_sends_it() {
+        let loopback = serve(1 << 20, move |endpoint| async move {
+            if let Some(incoming) = endpoint.accept().await
+                && let Ok(connection) = incoming.await
+            {
+                let _ = connection.closed().await;
+            }
+        });
+        let mut client = build_trusting_client(&loopback);
+        let url = Url::parse(&format!("https://127.0.0.1:{}/", loopback.address.port())).unwrap();
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+
+        client.open(&url, loopback.address).unwrap();
+
+        let exchange_id = client
+            .start_request(&url, RequestOptions::new(HttpMethod::Get))
+            .unwrap();
+
+        while !client.state.borrow().exchanges[&exchange_id].is_request_sent {
+            assert!(Instant::now() < deadline);
+            client.service().unwrap();
+            client.wait(VERIFICATION_POLL).unwrap();
+        }
+
+        let index = client.state.borrow().current_connection_index.unwrap();
+
+        client
+            .endpoint
+            .conn_get_mut(index)
+            .unwrap()
+            .close(false, LOCAL_CLOSE_ERROR_CODE, LOCAL_CLOSE_REASON.as_bytes())
+            .unwrap();
+        client.service().unwrap();
+
+        assert_eq!(
+            (
+                client.take_outcome(exchange_id).and_then(Result::err),
+                client.state.borrow().current_connection_index,
+            ),
+            (
+                Some(RequestFailure::Failed(format!(
+                    "local error: code={LOCAL_CLOSE_ERROR_CODE}, reason={LOCAL_CLOSE_REASON}"
+                ))),
+                None,
+            ),
+            "QuicConnection::CloseConnection tears the connection down as it sends its CONNECTION_CLOSE and QuicSession::OnConnectionClosed closes every open stream, so a local close fails the open requests in the same pass instead of three PTOs later"
+        );
+    }
+
+    #[test]
     fn a_close_before_the_handshake_is_confirmed_leaves_at_every_level_the_client_holds_keys_for() {
         let (closings, closed) = std::sync::mpsc::channel();
         let loopback = serve(1 << 20, move |endpoint| async move {
@@ -3575,10 +3865,11 @@ mod loopback_tests {
                 let _ = closings.send(close);
             }
         });
-        let relay = relay_to(loopback.address);
+        let relay = relay_to(loopback.address, CLIENT_HELLO_DATAGRAMS);
         let mut client = build_trusting_client(&loopback);
         let url = Url::parse(&format!("https://127.0.0.1:{}/", relay.address.port())).unwrap();
 
+        client.open(&url, relay.address).unwrap();
         client
             .start_request(&url, RequestOptions::new(HttpMethod::Get))
             .unwrap();
@@ -3799,10 +4090,7 @@ mod loopback_tests {
     fn drive_exchange(client: &mut Client, exchange_id: u64) -> Option<u16> {
         loop {
             if let Err(error) = client.service() {
-                client
-                    .state
-                    .borrow_mut()
-                    .fail_exchange(exchange_id, error.to_string());
+                client.fail_requests(&error.to_string());
             }
 
             if let Some(outcome) = client.take_outcome(exchange_id) {
@@ -3824,6 +4112,7 @@ mod loopback_tests {
     fn start_probe_exchange(client: &mut Client, loopback: &Loopback) -> u64 {
         let url = Url::parse(&format!("https://127.0.0.1:{}/", loopback.address.port())).unwrap();
 
+        client.open(&url, loopback.address).unwrap();
         client
             .start_request(
                 &url,
@@ -3836,19 +4125,19 @@ mod loopback_tests {
             .unwrap()
     }
 
-    fn wait_for_verification<T>(client: &mut Client, receiver: &std::sync::mpsc::Receiver<T>) -> T {
+    fn receive_while_serving<T>(client: &mut Client, receiver: &std::sync::mpsc::Receiver<T>) -> T {
         let deadline = Instant::now() + VERIFICATION_DEADLINE;
 
         loop {
             client.service().unwrap();
 
-            if let Ok(started) = receiver.try_recv() {
-                return started;
+            if let Ok(received) = receiver.try_recv() {
+                return received;
             }
 
             assert!(
                 Instant::now() < deadline,
-                "the handshake reaches the server certificate"
+                "the awaited message arrives while the client serves its connection"
             );
             client.wait(VERIFICATION_POLL).unwrap();
         }
@@ -3867,7 +4156,7 @@ mod loopback_tests {
                     sender.send((chain.len(), verification)).unwrap();
                 }));
             let exchange_id = start_probe_exchange(&mut client, &loopback);
-            let (chain_length, verification) = wait_for_verification(&mut client, &receiver);
+            let (chain_length, verification) = receive_while_serving(&mut client, &receiver);
 
             for _ in 0..PENDING_ROUNDS {
                 client.service().unwrap();
@@ -3902,7 +4191,7 @@ mod loopback_tests {
                 sender.send(verification).unwrap();
             }));
         let exchange_id = start_probe_exchange(&mut client, &loopback);
-        let verification = wait_for_verification(&mut client, &receiver);
+        let verification = receive_while_serving(&mut client, &receiver);
 
         std::thread::spawn(move || drop(verification))
             .join()
@@ -4105,6 +4394,9 @@ mod loopback_tests {
             loopback.address.port()
         ))
         .unwrap();
+
+        client.open(&url, loopback.address).unwrap();
+
         let exchange_id = client
             .start_request(&url, RequestOptions::<String, String>::default())
             .unwrap();
@@ -4240,13 +4532,13 @@ mod loopback_tests {
 
     #[test]
     fn a_connection_the_server_closed_while_idle_is_replaced_before_a_request() {
-        let loopback = serve_loopback_departing(1 << 20, Departure::ClosesAfterAnswering);
+        let (loopback, closer) = serve_loopback_closing_on_request();
         let mut client = build_trusting_client(&loopback);
         let first = request_loopback(&mut client, &loopback, "/", None)
             .map(|response| response.status)
             .ok();
 
-        std::thread::sleep(Duration::from_millis(300));
+        closer.close_connection();
 
         let second = request_loopback(&mut client, &loopback, "/", None)
             .map(|response| response.status)
@@ -4318,8 +4610,8 @@ mod loopback_tests {
     }
 
     #[test]
-    fn a_client_opened_toward_a_destination_never_connects_on_its_own_once_its_connection_closed() {
-        let loopback = serve_loopback_departing(1 << 20, Departure::ClosesAfterAnswering);
+    fn a_closed_connection_fails_requests_unprocessed_until_the_caller_opens_the_next() {
+        let (loopback, closer) = serve_loopback_closing_on_request();
         let mut client = build_trusting_client(&loopback);
         let url = Url::parse(&format!("https://127.0.0.1:{}/", loopback.address.port())).unwrap();
 
@@ -4330,7 +4622,7 @@ mod loopback_tests {
             .ok()
             .and_then(|exchange_id| drive_exchange(&mut client, exchange_id));
 
-        std::thread::sleep(SERVER_CLOSE_WAIT);
+        closer.close_connection();
 
         let was_usable = client.check_usable();
         let refused = client
@@ -4341,7 +4633,7 @@ mod loopback_tests {
         assert_eq!(
             (answered, was_usable, refused, is_reopened),
             (Some(200), true, Err(true), true),
-            "a client given its destination through open leaves the next connection to its caller: a request that finds the connection closed, even when the close is read only as the request starts, fails unprocessed instead of being sent on a connection the client opens itself toward an address the system resolver gives for the URL, and the caller opens the next one"
+            "a request that finds the connection closed, even when the close is read only as the request starts, fails unprocessed without being sent, as the client never connects on its own, and the caller opens the next connection"
         );
     }
 

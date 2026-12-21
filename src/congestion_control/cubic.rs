@@ -51,6 +51,10 @@ const BETA: f64 = 0.7;
 /// See <https://www.rfc-editor.org/rfc/rfc9438.html#name-constants-of-interest>.
 const ALPHA: f64 = 3.0 * (1.0 - BETA) / (1.0 + BETA);
 
+const SLOW_START_PACING_GAIN: f64 = 2.0;
+
+const CONGESTION_AVOIDANCE_PACING_GAIN: f64 = 1.25;
+
 /// Cubic Configuration.
 #[derive(Debug)]
 pub struct CubicConfig {
@@ -224,10 +228,9 @@ impl Cubic {
             config.initial_rtt.unwrap_or(crate::INITIAL_RTT),
             Duration::from_micros(1),
         );
-        let pacing_rate = (initial_cwnd as f64 / initial_rtt.as_secs_f64()) as u64;
         let hystart_enabled = config.hystart_enabled;
         let alpha = 3.0 * (1.0 - config.beta) / (1.0 + config.beta);
-        Self {
+        let mut cubic = Self {
             config,
             hystart: HystartPlusPlus::new(hystart_enabled),
             cwnd: initial_cwnd,
@@ -240,10 +243,29 @@ impl Cubic {
             recovery_epoch_start: None,
             last_sent_time: None,
             stats: Default::default(),
-            pacing_rate,
+            pacing_rate: 0,
             min_pacing_rate: None,
             initial_rtt,
-        }
+        };
+
+        cubic.pacing_rate = cubic.compute_pacing_rate(initial_rtt);
+        cubic
+    }
+
+    fn compute_pacing_rate(&self, smoothed_rtt: Duration) -> u64 {
+        let gain = if self.in_slow_start() {
+            SLOW_START_PACING_GAIN
+        } else {
+            CONGESTION_AVOIDANCE_PACING_GAIN
+        };
+
+        let rtt = if smoothed_rtt.is_zero() {
+            self.initial_rtt
+        } else {
+            smoothed_rtt
+        };
+
+        (self.cwnd as f64 * gain / rtt.as_secs_f64()) as u64
     }
 
     /// Calculate window increase during congestion avoidance.
@@ -415,11 +437,7 @@ impl CongestionController for Cubic {
             self.cwnd_inc %= self.config.max_datagram_size;
         }
 
-        self.pacing_rate = if rtt.smoothed_rtt().is_zero() {
-            (self.cwnd as u128 * 1_000_000 / self.initial_rtt.as_micros()) as u64
-        } else {
-            (self.cwnd as u128 * 1_000_000 / rtt.smoothed_rtt().as_micros()) as u64
-        };
+        self.pacing_rate = self.compute_pacing_rate(rtt.smoothed_rtt());
         self.min_pacing_rate = match self.min_pacing_rate {
             None => Some(self.pacing_rate),
             Some(min_pacing_rate) => Some(min_pacing_rate.min(self.pacing_rate)),

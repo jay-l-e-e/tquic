@@ -114,11 +114,6 @@ const RESET_TOKEN_LEN: usize = 16;
 /// a Stateless Reset Packet is 21 bytes.
 const MIN_RESET_PACKET_LEN: usize = 21;
 
-/// Assuming the maximum possible connection ID and packet number size, the 1RTT
-/// packet size is:
-/// 1 (header) + 20 (cid) + 4 (pkt num) + 1 (payload) + 16 (AEAD tag) = 42 bytes
-const MAX_RESET_PACKET_LEN: usize = 42;
-
 /// The encoded size of length field in long header.
 const LENGTH_FIELD_LEN: usize = 2;
 
@@ -130,6 +125,16 @@ const MIN_PAYLOAD_LEN: usize = 4;
 const MAX_CLOSE_REASON_LEN: usize = 256;
 
 const SERIALIZATION_FAILURE_REASON: &[u8] = b"Failed to SerializePacket.";
+
+const MESSAGE_TOO_BIG_CLOSE_REASON: &[u8] = b"27:Write failed with error: -142 (Unknown error)";
+
+const NETWORK_IDLE_TIMEOUT_ERROR: u32 = 25;
+
+const HANDSHAKE_TIMEOUT_ERROR: u32 = 67;
+
+const MICROSECONDS_PER_SECOND: u128 = 1_000_000;
+
+const MICROSECONDS_PER_MILLISECOND: u128 = 1_000;
 
 const GOOGLE_CONNECTION_OPTIONS: [[u8; 4]; 1] = [*b"ORIG"];
 
@@ -170,23 +175,12 @@ const MAX_STREAMS_PER_TYPE: u64 = 1 << 60;
 /// needs to be greater than the stream flow control window.
 const CONNECTION_WINDOW_FACTOR: f64 = 1.5;
 
-/// Resumed connections over the same network MAY use the previous connection's
-/// final smoothed RTT value as the resumed connection's initial RTT. When no
-/// previous RTT is available, the initial RTT SHOULD be set to 333 milliseconds.
-/// This results in handshakes starting with a PTO of 1 second, as recommended
-/// for TCP's initial RTO
-const INITIAL_RTT: Duration = Duration::from_millis(333);
+const INITIAL_RTT: Duration = Duration::from_millis(100);
 
 /// Default handshake timeout is 10 seconds.
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 const CLIENT_IDLE_TIMEOUT_MARGIN: Duration = Duration::from_secs(1);
-
-///  Default linear factor for calculating the probe timeout.
-const DEFAULT_PTO_LINEAR_FACTOR: u64 = 0;
-
-/// Default upper limit of probe timeout.
-const MAX_PTO: Duration = Duration::MAX;
 
 /// Result type for quic operations.
 pub type Result<T> = std::result::Result<T, Error>;
@@ -697,7 +691,7 @@ impl Config {
         self.recovery.copa_use_standing_rtt = v;
     }
 
-    /// Set the initial RTT in milliseconds. The default value is 333ms.
+    /// Set the initial RTT in milliseconds. The default value is 100ms.
     ///
     /// The configuration should be changed with caution. Setting a value less than the default
     /// will cause retransmission of handshake packets to be more aggressive.
@@ -712,27 +706,10 @@ impl Config {
     }
 
     /// Set clock granularity used by the pacer.
-    /// The default value is 1 milliseconds.
+    /// The default value is 1 millisecond.
     pub fn set_pacing_granularity(&mut self, millis: u64) {
         self.recovery.pacing_granularity =
             cmp::max(Duration::from_millis(millis), TIMER_GRANULARITY);
-    }
-
-    /// Set the linear factor for calculating the probe timeout.
-    /// The endpoint do not backoff the first `v` consecutive probe timeouts.
-    /// The default value is `0`.
-    /// The configuration should be changed with caution. Setting a value greater than the default
-    /// will cause retransmission to be more aggressive.
-    pub fn set_pto_linear_factor(&mut self, v: u64) {
-        self.recovery.pto_linear_factor = v;
-    }
-
-    /// Set the upper limit of probe timeout in milliseconds.
-    /// A Probe Timeout (PTO) triggers the sending of one or two probe datagrams and enables a
-    /// connection to recover from loss of tail packets or acknowledgments.
-    /// See RFC 9002 Section 6.2.
-    pub fn set_max_pto(&mut self, millis: u64) {
-        self.recovery.max_pto = cmp::max(Duration::from_millis(millis), TIMER_GRANULARITY);
     }
 
     /// Set the `active_connection_id_limit` transport parameter.
@@ -812,8 +789,7 @@ impl Config {
         self.retry = enable_retry;
     }
 
-    /// Set whether stateless reset is allowed.
-    /// Applicable to Endpoint only.
+    /// Set whether a received stateless reset closes its connection.
     pub fn enable_stateless_reset(&mut self, enable_stateless_reset: bool) {
         self.stateless_reset = enable_stateless_reset;
     }
@@ -986,12 +962,6 @@ pub struct RecoveryConfig {
 
     /// Clock granularity used by the pacer.
     pub pacing_granularity: Duration,
-
-    /// Linear factor for calculating the probe timeout.
-    pub pto_linear_factor: u64,
-
-    /// Upper limit of probe timeout.
-    pub max_pto: Duration,
 }
 
 impl Default for RecoveryConfig {
@@ -1016,8 +986,6 @@ impl Default for RecoveryConfig {
             initial_rtt: INITIAL_RTT,
             enable_pacing: true,
             pacing_granularity: time::Duration::from_millis(1),
-            pto_linear_factor: DEFAULT_PTO_LINEAR_FACTOR,
-            max_pto: MAX_PTO,
         }
     }
 }
@@ -1178,6 +1146,10 @@ pub trait PacketSendHandler {
     /// this is less than `pkts.len()`, the connection will retry with a further
     /// `on_packets_send()` call to send the remaining messages.
     fn on_packets_send(&self, pkts: &[(Vec<u8>, PacketInfo)]) -> Result<usize>;
+
+    fn retry_time(&self) -> Option<Instant> {
+        Some(Instant::now() + TIMER_GRANULARITY)
+    }
 }
 
 /// The stream's side to shutdown.
@@ -1346,34 +1318,6 @@ mod tests {
         let config = Config::new()?;
 
         assert!(!config.recovery.enable_dplpmtud);
-
-        Ok(())
-    }
-
-    #[test]
-    fn pto_linear_factor() -> Result<()> {
-        let mut config = Config::new()?;
-        assert_eq!(config.recovery.pto_linear_factor, DEFAULT_PTO_LINEAR_FACTOR);
-
-        config.set_pto_linear_factor(0);
-        assert_eq!(config.recovery.pto_linear_factor, 0);
-
-        config.set_pto_linear_factor(100);
-        assert_eq!(config.recovery.pto_linear_factor, 100);
-
-        Ok(())
-    }
-
-    #[test]
-    fn max_pto() -> Result<()> {
-        let mut config = Config::new()?;
-        assert_eq!(config.recovery.max_pto, MAX_PTO);
-
-        config.set_max_pto(0);
-        assert_eq!(config.recovery.max_pto, TIMER_GRANULARITY);
-
-        config.set_max_pto(300000);
-        assert_eq!(config.recovery.max_pto, Duration::from_millis(300000));
 
         Ok(())
     }

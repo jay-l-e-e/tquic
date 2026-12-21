@@ -226,6 +226,9 @@ impl PacketSendHandler for QuicSocket {
                     debug!("socket send would block");
                     return Ok(count);
                 }
+                if count > 0 {
+                    return Ok(count);
+                }
                 return Err(tquic_mimic_chromium_client::Error::InvalidOperation(
                     format!("socket send_to(): {:?}", e),
                 ));

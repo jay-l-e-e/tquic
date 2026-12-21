@@ -440,7 +440,8 @@ typedef struct http3_methods_t {
    */
   void (*on_stream_finished)(void *ctx, uint64_t stream_id);
   /**
-   * Called when the stream receives a RESET_STREAM frame from the peer.
+   * Called when the stream receives a RESET_STREAM frame from the peer, or is
+   * reset because its field section exceeded the local SETTINGS_MAX_FIELD_SECTION_SIZE.
    */
   void (*on_stream_reset)(void *ctx, uint64_t stream_id, uint64_t error_code);
   /**
@@ -509,7 +510,7 @@ void quic_config_set_recv_udp_payload_size(struct quic_config_t *config, uint16_
 
 /**
  * Enable the Datagram Packetization Layer Path MTU Discovery
- * default value is true.
+ * default value is false.
  */
 void enable_dplpmtud(struct quic_config_t *config, bool v);
 
@@ -639,7 +640,7 @@ void quic_config_set_copa_steady_delta(struct quic_config_t *config, double v);
 void quic_config_enable_copa_use_standing_rtt(struct quic_config_t *config, bool v);
 
 /**
- * Set the initial RTT in milliseconds. The default value is 333ms.
+ * Set the initial RTT in milliseconds. The default value is 100ms.
  * The configuration should be changed with caution. Setting a value less than the default
  * will cause retransmission of handshake packets to be more aggressive.
  */
@@ -653,26 +654,9 @@ void quic_config_enable_pacing(struct quic_config_t *config, bool v);
 
 /**
  * Set clock granularity used by the pacer.
- * The default value is 10 milliseconds.
+ * The default value is 1 millisecond.
  */
 void quic_config_set_pacing_granularity(struct quic_config_t *config, uint64_t v);
-
-/**
- * Set the linear factor for calculating the probe timeout.
- * The endpoint do not backoff the first `v` consecutive probe timeouts.
- * The default value is `0`.
- * The configuration should be changed with caution. Setting a value greater than the default
- * will cause retransmission to be more aggressive.
- */
-void quic_config_set_pto_linear_factor(struct quic_config_t *config, uint64_t v);
-
-/**
- * Set the upper limit of probe timeout in milliseconds.
- * A Probe Timeout (PTO) triggers the sending of one or two probe datagrams and enables a
- * connection to recover from loss of tail packets or acknowledgments.
- * See RFC 9002 Section 6.2.
- */
-void quic_config_set_max_pto(struct quic_config_t *config, uint64_t v);
 
 /**
  * Set the `active_connection_id_limit` transport parameter.
@@ -741,8 +725,7 @@ int quic_config_set_address_token_key(struct quic_config_t *config,
 void quic_config_enable_retry(struct quic_config_t *config, bool enabled);
 
 /**
- * Set whether stateless reset is allowed.
- * Applicable to Endpoint only.
+ * Set whether a received stateless reset closes its connection.
  */
 void quic_config_enable_stateless_reset(struct quic_config_t *config, bool enabled);
 
@@ -1126,11 +1109,6 @@ const struct quic_conn_stats_t *quic_conn_stats(struct quic_conn_t *conn);
  * Return the trace id of the connection
  */
 void quic_conn_trace_id(struct quic_conn_t *conn, const uint8_t **out, size_t *out_len);
-
-/**
- * Check whether the connection is draining.
- */
-bool quic_conn_is_draining(struct quic_conn_t *conn);
 
 /**
  * Check whether the connection is closing.

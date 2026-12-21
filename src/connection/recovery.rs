@@ -24,6 +24,7 @@ use log::*;
 use super::Connection;
 use super::HandshakeStatus;
 use super::rtt::RttEstimator;
+use super::rtt::multiply_rounded;
 use super::space::AckedPacket;
 use super::space::PacketNumSpace;
 use super::space::PacketNumSpaceMap;
@@ -50,7 +51,17 @@ const INITIAL_PACKET_THRESHOLD: u64 = 3;
 
 const INITIAL_TIME_THRESHOLD: f64 = 9.0 / 8.0;
 
-const MAX_PTO_PROBES_COUNT: usize = 2;
+const PROBE_PACKETS_PER_TIMEOUT: usize = 1;
+
+const PACKET_NUMBERS_SKIPPED_PER_PROBE_TIMEOUT: u64 = 1;
+
+const PROBE_TIMEOUT_MULTIPLIER_WITHOUT_RTT_SAMPLES: u32 = 3;
+
+const MINIMUM_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(10);
+
+const PROBE_TIMEOUT_MEAN_DEVIATION_MULTIPLIER: u32 = 2;
+
+const FIRST_PROBE_TIMEOUT_SMOOTHED_RTT_MULTIPLIER: f64 = 1.5;
 
 /// An implementation of the loss detection mechanisms described in
 /// RFC 9002 Section 6 and Appendix A.
@@ -63,15 +74,9 @@ pub struct Recovery {
     /// The validated maximum size of outgoing UDP payloads in bytes.
     pub max_datagram_size: usize,
 
-    /// The endpoint do not backoff the first `pto_linear_factor` consecutive probe timeouts.
-    pto_linear_factor: u64,
-
-    /// Upper limit of probe timeout.
-    max_pto: Duration,
-
     /// The number of times a PTO has been sent without receiving an
     /// acknowledgment. It is used for PTO calculation.
-    pto_count: usize,
+    pto_count: u32,
 
     /// Multi-modal timer used for loss detection. The duration of the timer is
     /// based on the timer's mode, which is set in the packet and timer events.
@@ -128,8 +133,6 @@ impl Recovery {
         Recovery {
             max_ack_delay: conf.max_ack_delay,
             max_datagram_size: crate::DEFAULT_SEND_UDP_PAYLOAD_SIZE,
-            pto_linear_factor: conf.pto_linear_factor,
-            max_pto: conf.max_pto,
             pto_count: 0,
             loss_detection_timer: None,
             pkt_thresh: INITIAL_PACKET_THRESHOLD,
@@ -242,6 +245,16 @@ impl Recovery {
 
         // Update the largest packet number acknowledged in the space
         let largest_acked_pkt = ranges.max().unwrap();
+        if let Some(send_delta) = Self::measure_send_delta(space, largest_acked_pkt, now) {
+            let ack_delay = Duration::from_micros(ack_delay);
+            let ack_delay = if handshake_status.confirmed {
+                cmp::min(ack_delay, self.max_ack_delay)
+            } else {
+                ack_delay
+            };
+            self.rtt.update(ack_delay, send_delta);
+            self.pto_count = 0;
+        }
         if space.largest_acked_pkt == u64::MAX {
             space.largest_acked_pkt = largest_acked_pkt;
         } else {
@@ -262,27 +275,10 @@ impl Recovery {
 
         // Detect acked packets
         let mut newly_acked_pkts = Vec::<AckedPacket>::new();
-        let rtt_sample = self.detect_acked_packets(ranges, space, &mut newly_acked_pkts, now);
+        self.detect_acked_packets(ranges, space, &mut newly_acked_pkts, now);
         if newly_acked_pkts.is_empty() {
+            self.set_loss_detection_timer(space_id, spaces, handshake_status, now);
             return Ok((0, 0));
-        }
-
-        // Update RTT estimation
-        // TODO: check ack_delay against amx_ack_delay
-        if let Some(rtt) = rtt_sample {
-            // When adjusting an RTT sample using peer-reported acknowledgment
-            // delays, an endpoint:
-            // - MAY ignore the acknowledgment delay for Initial packets, since
-            // these acknowledgments are not delayed by the peer.
-            // - SHOULD ignore the peer's max_ack_delay until the handshake is
-            // confirmed.
-            // - MUST use the lesser of the acknowledgment delay and the peer's
-            // max_ack_delay after the handshake is confirmed;
-            // See RFC 9000 Section 5.3
-            let ack_delay = Duration::from_micros(ack_delay);
-            if !rtt.is_zero() {
-                self.rtt.update(ack_delay, rtt);
-            }
         }
 
         // Detect lost packets
@@ -301,25 +297,40 @@ impl Recovery {
             self.congestion.end_ack();
         }
 
-        self.pto_count = 0;
         self.set_loss_detection_timer(space_id, spaces, handshake_status, now);
         Ok((lost_packets, lost_bytes))
     }
 
+    pub(crate) fn check_consecutive_probe_timeout(&self) -> bool {
+        self.pto_count > 0
+    }
+
+    fn measure_send_delta(
+        space: &PacketNumSpace,
+        largest_acked_pkt: u64,
+        now: Instant,
+    ) -> Option<Duration> {
+        let index = space
+            .sent
+            .binary_search_by_key(&largest_acked_pkt, |sent_pkt| sent_pkt.pkt_num)
+            .ok()?;
+        let sent_pkt = &space.sent[index];
+        let is_largest = space
+            .get_largest_acked_pkt()
+            .is_none_or(|largest| largest_acked_pkt > largest);
+        let is_in_flight = sent_pkt.in_flight && sent_pkt.time_lost.is_none();
+        (sent_pkt.time_acked.is_none() && (is_largest || is_in_flight))
+            .then(|| now.saturating_duration_since(sent_pkt.time_sent))
+    }
+
     /// Detect acknowledged packets.
-    ///
-    /// It return the latest RTT sample, if any.
     fn detect_acked_packets(
         &mut self,
         ranges: &RangeSet,
         space: &mut PacketNumSpace,
         newly_acked: &mut Vec<AckedPacket>,
         now: Instant,
-    ) -> Option<Duration> {
-        let mut largest_newly_acked_pkt_num = 0;
-        let mut largest_newly_acked_sent_time = now;
-        let mut newly_ack_eliciting_pkt_acked = false;
-
+    ) {
         let mut idx = 0;
         'ranges_loop: for r in ranges.iter() {
             'sent_pkt_loop: while idx < space.sent.len() {
@@ -338,15 +349,6 @@ impl Recovery {
                 // TODO: detect spurious retransmissions and increase the
                 // packet or time reordering threshold
 
-                // TODO: update rtt.
-
-                largest_newly_acked_pkt_num = sent_pkt.pkt_num;
-                largest_newly_acked_sent_time = sent_pkt.time_sent;
-                if sent_pkt.ack_eliciting {
-                    newly_ack_eliciting_pkt_acked = true
-                }
-
-                // A packet already declared lost was removed from the flight then.
                 if sent_pkt.in_flight && sent_pkt.time_lost.is_none() {
                     space.bytes_in_flight =
                         space.bytes_in_flight.saturating_sub(sent_pkt.sent_size);
@@ -399,17 +401,6 @@ impl Recovery {
                     break 'ranges_loop;
                 }
             }
-        }
-
-        // An endpoint generates an RTT sample on receiving an ACK frame that
-        // meets the following two conditions:
-        // * the largest acknowledged packet number is newly acknowledged
-        // * at least one of the newly acknowledged packets was ack-eliciting
-        if largest_newly_acked_pkt_num == space.largest_acked_pkt && newly_ack_eliciting_pkt_acked {
-            let latest_rtt = now.saturating_duration_since(largest_newly_acked_sent_time);
-            Some(latest_rtt)
-        } else {
-            None
         }
     }
 
@@ -554,37 +545,49 @@ impl Recovery {
         space.sent.drain(..lowest_non_expired_pkt_index);
     }
 
-    // Set timer for loss detection.
-    //
-    // See RFC 9002 A.8. Setting the Loss Detection Timer
-    fn set_loss_detection_timer(
+    pub(super) fn set_loss_detection_timer(
         &mut self,
         space_id: SpaceId,
-        spaces: &mut PacketNumSpaceMap,
+        spaces: &PacketNumSpaceMap,
         handshake_status: HandshakeStatus,
         now: Instant,
     ) {
-        // Loss timer.
+        let deadline = self.find_loss_detection_deadline(space_id, spaces, handshake_status, now);
+        let Some((armed, deadline)) = self.loss_detection_timer.zip(deadline) else {
+            self.loss_detection_timer = deadline;
+            return;
+        };
+        let is_postponed = !handshake_status.confirmed
+            && deadline > armed
+            && Self::find_last_sent_for_probe(space_id, spaces, handshake_status).is_none();
+        let is_within_granularity =
+            cmp::max(deadline, armed) - cmp::min(deadline, armed) < TIMER_GRANULARITY;
+        if !is_postponed && !is_within_granularity {
+            self.loss_detection_timer = Some(deadline);
+        }
+    }
+
+    fn find_loss_detection_deadline(
+        &self,
+        space_id: SpaceId,
+        spaces: &PacketNumSpaceMap,
+        handshake_status: HandshakeStatus,
+        now: Instant,
+    ) -> Option<Instant> {
+        if handshake_status.holds_undecryptable_packets
+            && !handshake_status.confirmed
+            && self.stats.pto_count == 0
+        {
+            return Some(now + TIMER_GRANULARITY);
+        }
+        if self.ack_eliciting_in_flight == 0 && handshake_status.peer_verified_address {
+            return None;
+        }
         let (earliest_loss_time, _) = self.get_loss_time_and_space(space_id, spaces);
         if earliest_loss_time.is_some() {
-            // Time threshold loss detection.
-            self.loss_detection_timer = earliest_loss_time;
-            return;
+            return earliest_loss_time;
         }
-
-        // TODO: The server's timer is not set if nothing can be sent.
-
-        if self.ack_eliciting_in_flight == 0 && handshake_status.peer_verified_address {
-            // There is nothing to detect lost, so no timer is set.
-            // However, the client needs to arm the timer if the
-            // server might be blocked by the anti-amplification limit.
-            self.loss_detection_timer = None;
-            return;
-        }
-
-        // PTO timer.
-        let (timeout, _) = self.get_pto_time_and_space(space_id, spaces, handshake_status, now);
-        self.loss_detection_timer = timeout;
+        Some(self.find_probe_timeout_deadline(space_id, spaces, handshake_status, now))
     }
 
     /// Return expiration time of loss timer
@@ -605,52 +608,49 @@ impl Recovery {
         #[cfg(feature = "qlog")] qlog: Option<&mut qlog::QlogWriter>,
         now: Instant,
     ) -> (u64, u64) {
+        self.loss_detection_timer = None;
         let (earliest_loss_time, sid) = self.get_loss_time_and_space(space_id, spaces);
-        let space = match spaces.get_mut(sid) {
-            Some(space) => space,
-            None => return (0, 0),
-        };
-
-        // Loss timer mode
-        if earliest_loss_time.is_some() {
-            // Time threshold loss detection.
-            let (lost_packets, lost_bytes) = self.detect_lost_packets(
-                space,
-                #[cfg(feature = "qlog")]
-                qlog,
-                now,
-            );
-            self.drain_sent_packets(space, now, self.rtt.smoothed_rtt());
-            self.set_loss_detection_timer(space_id, spaces, handshake_status, now);
-            return (lost_packets, lost_bytes);
+        if earliest_loss_time.is_none() {
+            self.on_probe_timeout(space_id, spaces, handshake_status, now);
+            return (0, 0);
         }
-
-        // PTO timer mode
-        let sid = if self.ack_eliciting_in_flight > 0 {
-            // Send new data if available, else retransmit old data. If neither
-            // is available, send a single PING frame.
-            let (_, e) = self.get_pto_time_and_space(space_id, spaces, handshake_status, now);
-            e
-        } else {
-            // Client sends an anti-deadlock packet: Initial is padded to earn
-            // more anti-amplification credit, a Handshake packet proves address
-            // ownership.
-            if handshake_status.derived_handshake_keys {
-                Handshake
-            } else {
-                Initial
-            }
-        };
         let space = match spaces.get_mut(sid) {
             Some(space) => space,
             None => return (0, 0),
         };
-        self.pto_count += 1;
 
-        space.loss_probes = match sid {
-            Initial | Handshake => 1,
-            _ => cmp::min(self.pto_count, MAX_PTO_PROBES_COUNT),
+        let (lost_packets, lost_bytes) = self.detect_lost_packets(
+            space,
+            #[cfg(feature = "qlog")]
+            qlog,
+            now,
+        );
+        self.drain_sent_packets(space, now, self.rtt.smoothed_rtt());
+        self.set_loss_detection_timer(space_id, spaces, handshake_status, now);
+        (lost_packets, lost_bytes)
+    }
+
+    fn on_probe_timeout(
+        &mut self,
+        space_id: SpaceId,
+        spaces: &mut PacketNumSpaceMap,
+        handshake_status: HandshakeStatus,
+        now: Instant,
+    ) {
+        let last_sent = Self::find_last_sent_for_probe(space_id, spaces, handshake_status);
+        let probe_space_id = match last_sent {
+            Some((_, sent_space_id)) => sent_space_id,
+            None if handshake_status.derived_handshake_keys => Handshake,
+            None => Initial,
         };
+        let next_pkt_num = spaces.next_pkt_num() + PACKET_NUMBERS_SKIPPED_PER_PROBE_TIMEOUT;
+        let Some(space) = spaces.get_mut(probe_space_id) else {
+            return;
+        };
+        self.pto_count = self.pto_count.saturating_add(1);
+        self.stats.pto_count = self.stats.pto_count.saturating_add(1);
+        space.next_pkt_num = next_pkt_num;
+        space.loss_probes = PROBE_PACKETS_PER_TIMEOUT;
 
         // An endpoint SHOULD include new data in packets that are sent on PTO
         // expiration. Previously sent data MAY be sent if no new data can be
@@ -668,24 +668,25 @@ impl Recovery {
         }
 
         self.set_loss_detection_timer(space_id, spaces, handshake_status, now);
-        (0, 0)
+    }
+
+    fn list_candidate_spaces(space_id: SpaceId) -> [SpaceId; 3] {
+        if space_id != Initial && space_id != Handshake {
+            [Initial, Handshake, space_id]
+        } else {
+            [Initial, Handshake, Data]
+        }
     }
 
     /// Return the min loss time and the corresponding space
     fn get_loss_time_and_space(
-        &mut self,
+        &self,
         space_id: SpaceId,
         spaces: &PacketNumSpaceMap,
     ) -> (Option<Instant>, SpaceId) {
-        let candidates = if space_id != Initial && space_id != Handshake {
-            [Initial, Handshake, space_id]
-        } else {
-            [Initial, Handshake, Data]
-        };
-
         let mut sid = Initial;
         let mut time = None;
-        for s in candidates {
+        for s in Self::list_candidate_spaces(space_id) {
             let space = match spaces.get(s) {
                 Some(space) => space,
                 None => continue,
@@ -700,86 +701,99 @@ impl Recovery {
         (time, sid)
     }
 
-    /// Calculate the probe timeout.
-    fn calculate_pto(&self) -> Duration {
-        let backoff_factor = self
-            .pto_count
-            .saturating_sub(self.pto_linear_factor as usize);
-
-        cmp::min(
-            self.rtt.pto_base() * 2_u32.saturating_pow(backoff_factor as u32),
-            self.max_pto,
-        )
+    pub(crate) fn probe_timeout_delay(&self, space_id: SpaceId) -> Duration {
+        self.probe_timeout_interval(space_id)
+            .saturating_mul(2_u32.saturating_pow(self.pto_count))
     }
 
-    /// Calculate the probe timeout include `max_ack_delay`.
-    fn pto_with_ack_delay(&self, duration: Duration) -> Duration {
-        let backoff_factor = self
-            .pto_count
-            .saturating_sub(self.pto_linear_factor as usize);
-
-        cmp::min(
-            duration + self.max_ack_delay * 2_u32.saturating_pow(backoff_factor as u32),
-            self.max_pto,
-        )
+    pub(crate) fn probe_timeout_interval(&self, space_id: SpaceId) -> Duration {
+        match self.rtt.sampled_smoothed_rtt() {
+            None => cmp::max(
+                self.rtt
+                    .initial_rtt()
+                    .saturating_mul(PROBE_TIMEOUT_MULTIPLIER_WITHOUT_RTT_SAMPLES),
+                MINIMUM_HANDSHAKE_TIMEOUT,
+            ),
+            Some(smoothed_rtt) => {
+                smoothed_rtt
+                    + cmp::max(
+                        self.rtt.mean_deviation() * PROBE_TIMEOUT_MEAN_DEVIATION_MULTIPLIER,
+                        TIMER_GRANULARITY,
+                    )
+                    + self.read_probe_timeout_ack_delay(space_id)
+            }
+        }
     }
 
-    /// Return the min pto time and the corresponding space
-    fn get_pto_time_and_space(
+    fn read_probe_timeout_ack_delay(&self, space_id: SpaceId) -> Duration {
+        match space_id {
+            Initial | Handshake => Duration::ZERO,
+            _ => self.max_ack_delay,
+        }
+    }
+
+    fn find_probe_timeout_deadline(
         &self,
         space_id: SpaceId,
-        spaces: &mut PacketNumSpaceMap,
+        spaces: &PacketNumSpaceMap,
         handshake_status: HandshakeStatus,
         now: Instant,
-    ) -> (Option<Instant>, SpaceId) {
-        let mut duration = self.calculate_pto();
-
-        // Arm PTO from now when there are no ack-eliciting packets inflight.
-        if self.ack_eliciting_in_flight == 0 {
-            if handshake_status.derived_handshake_keys {
-                return (Some(now + duration), SpaceId::Handshake);
-            } else {
-                return (Some(now + duration), SpaceId::Initial);
-            }
-        }
-
-        let candidates = if space_id != Initial && space_id != Handshake {
-            [Initial, Handshake, space_id]
-        } else {
-            [Initial, Handshake, Data]
+    ) -> Instant {
+        let Some((last_sent_time, sent_space_id)) =
+            Self::find_last_sent_for_probe(space_id, spaces, handshake_status)
+        else {
+            return now + self.probe_timeout_delay(Initial);
         };
+        let delay = self.probe_timeout_delay(sent_space_id);
+        let first_sent_time = spaces
+            .get(sent_space_id)
+            .filter(|_| self.pto_count == 0 && !matches!(sent_space_id, Initial | Handshake))
+            .and_then(Self::find_first_in_flight_time);
+        let deadline = match first_sent_time {
+            Some(first_sent_time) => cmp::max(
+                first_sent_time + delay,
+                last_sent_time
+                    + multiply_rounded(
+                        self.rtt.smoothed_rtt(),
+                        FIRST_PROBE_TIMEOUT_SMOOTHED_RTT_MULTIPLIER,
+                    ),
+            ),
+            None => last_sent_time + delay,
+        };
+        cmp::max(now, deadline)
+    }
 
-        let mut pto_timeout = None;
-        let mut pto_space = Initial;
+    fn find_last_sent_for_probe(
+        space_id: SpaceId,
+        spaces: &PacketNumSpaceMap,
+        handshake_status: HandshakeStatus,
+    ) -> Option<(Instant, SpaceId)> {
+        Self::list_candidate_spaces(space_id)
+            .into_iter()
+            .filter(|candidate| {
+                handshake_status.confirmed || matches!(candidate, Initial | Handshake)
+            })
+            .filter_map(|candidate| {
+                spaces
+                    .get(candidate)
+                    .filter(|space| space.ack_eliciting_in_flight > 0)
+                    .and_then(|space| space.time_of_last_sent_ack_eliciting_pkt)
+                    .map(|sent_time| (sent_time, candidate))
+            })
+            .min_by_key(|(sent_time, _)| *sent_time)
+    }
 
-        for sid in candidates {
-            let space = match spaces.get_mut(sid) {
-                Some(space) => space,
-                None => continue,
-            };
-            if space.ack_eliciting_in_flight == 0 {
-                continue;
-            }
-
-            if sid == Data {
-                // An endpoint MUST NOT set its PTO timer for the Application
-                // Data packet number space until the handshake is confirmed.
-                if !handshake_status.completed {
-                    return (pto_timeout, pto_space);
-                }
-                // Include max_ack_delay and backoff for Application Data.
-                duration = self.pto_with_ack_delay(duration);
-            }
-
-            let new_time = space
-                .time_of_last_sent_ack_eliciting_pkt
-                .map(|t| t + duration);
-            if pto_timeout.is_none() || new_time < pto_timeout {
-                pto_timeout = new_time;
-                pto_space = sid;
-            }
-        }
-        (pto_timeout, pto_space)
+    fn find_first_in_flight_time(space: &PacketNumSpace) -> Option<Instant> {
+        space
+            .sent
+            .iter()
+            .find(|sent_pkt| {
+                sent_pkt.in_flight
+                    && sent_pkt.ack_eliciting
+                    && sent_pkt.time_acked.is_none()
+                    && sent_pkt.time_lost.is_none()
+            })
+            .map(|sent_pkt| sent_pkt.time_sent)
     }
 
     pub(super) fn on_zero_rtt_rejected(
@@ -849,6 +863,7 @@ impl Recovery {
         space.loss_probes = 0;
         space.bytes_in_flight = 0;
         space.ack_eliciting_in_flight = 0;
+        self.pto_count = 0;
         self.set_loss_detection_timer(space_id, spaces, handshake_status, now);
     }
 
@@ -1006,11 +1021,10 @@ impl Recovery {
         self.stats.min_rtt = self.rtt.min_rtt().as_micros() as u64;
         self.stats.max_rtt = self.rtt.max_rtt().as_micros() as u64;
         self.stats.srtt = self.rtt.smoothed_rtt().as_micros() as u64;
-        self.stats.rttvar = self.rtt.rttvar().as_micros() as u64;
+        self.stats.rttvar = self.rtt.mean_deviation().as_micros() as u64;
         self.stats.in_slow_start = self.congestion.in_slow_start();
         self.stats.pacing_rate = self.congestion.pacing_rate().unwrap_or_default();
         self.stats.min_pacing_rate = self.congestion.min_pacing_rate().unwrap_or_default();
-        self.stats.pto_count = self.pto_count as u64;
     }
 
     /// Write a qlog RecoveryMetricsUpdated event if any recovery metric is updated.
@@ -1040,9 +1054,9 @@ impl Recovery {
         }
 
         let mut rtt_variance = None;
-        if self.last_metrics.rttvar != self.rtt.rttvar() {
-            self.last_metrics.rttvar = self.rtt.rttvar();
-            rtt_variance = Some(self.last_metrics.rttvar.as_secs_f32() * 1000.0);
+        if self.last_metrics.mean_deviation != self.rtt.mean_deviation() {
+            self.last_metrics.mean_deviation = self.rtt.mean_deviation();
+            rtt_variance = Some(self.last_metrics.mean_deviation.as_secs_f32() * 1000.0);
             updated = true;
         }
 
@@ -1121,9 +1135,7 @@ struct RecoveryMetrics {
     /// The most recent RTT sample.
     latest_rtt: Duration,
 
-    /// The RTT variance estimates the variation in the RTT samples using a
-    /// mean variation
-    rttvar: Duration,
+    mean_deviation: Duration,
 
     /// Congestion window in bytes.
     cwnd: u64,
@@ -1168,9 +1180,16 @@ mod tests {
             min_congestion_window: 2_u64,
             initial_congestion_window: 10_u64,
             initial_rtt: crate::INITIAL_RTT,
-            pto_linear_factor: crate::DEFAULT_PTO_LINEAR_FACTOR,
-            max_pto: crate::MAX_PTO,
             ..RecoveryConfig::default()
+        }
+    }
+
+    fn build_handshake_status(confirmed: bool) -> HandshakeStatus {
+        HandshakeStatus {
+            derived_handshake_keys: true,
+            peer_verified_address: true,
+            confirmed,
+            holds_undecryptable_packets: false,
         }
     }
 
@@ -1180,11 +1199,7 @@ mod tests {
         let mut recovery = Recovery::new(&conf);
         let mut spaces = PacketNumSpaceMap::new();
         let space_id = SpaceId::Handshake;
-        let status = HandshakeStatus {
-            derived_handshake_keys: true,
-            peer_verified_address: true,
-            completed: false,
-        };
+        let status = build_handshake_status(false);
         let mut now = Instant::now();
 
         // Fake sending of packet 0
@@ -1253,11 +1268,7 @@ mod tests {
         let mut recovery = Recovery::new(&conf);
         let mut spaces = PacketNumSpaceMap::new();
         let space_id = SpaceId::Handshake;
-        let status = HandshakeStatus {
-            derived_handshake_keys: true,
-            peer_verified_address: true,
-            completed: false,
-        };
+        let status = build_handshake_status(false);
         let mut now = Instant::now();
 
         // Fake sending of packet 0
@@ -1340,11 +1351,7 @@ mod tests {
         let mut recovery = Recovery::new(&conf);
         let mut spaces = PacketNumSpaceMap::new();
         let space_id = SpaceId::Handshake;
-        let status = HandshakeStatus {
-            derived_handshake_keys: true,
-            peer_verified_address: true,
-            completed: false,
-        };
+        let status = build_handshake_status(false);
         let mut now = Instant::now();
 
         // Fake sending of packet 0
@@ -1403,11 +1410,7 @@ mod tests {
         let mut recovery = Recovery::new(&conf);
         let mut spaces = PacketNumSpaceMap::new();
         let space_id = SpaceId::Handshake;
-        let status = HandshakeStatus {
-            derived_handshake_keys: true,
-            peer_verified_address: true,
-            completed: false,
-        };
+        let status = build_handshake_status(false);
         let mut now = Instant::now();
 
         // Fake sending of packet 0 on Handshake space
@@ -1470,6 +1473,38 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn discarding_a_packet_number_space_resets_the_probe_timeout_count() {
+        let mut recovery = Recovery::new(&new_test_recovery_config());
+        let mut spaces = PacketNumSpaceMap::new();
+        let status = build_handshake_status(false);
+        let now = Instant::now();
+        recovery.on_packet_sent(
+            new_test_sent_packet(0, 1000, now),
+            SpaceId::Handshake,
+            &mut spaces,
+            status,
+            now,
+        );
+        recovery.on_loss_detection_timeout(
+            SpaceId::Handshake,
+            &mut spaces,
+            status,
+            #[cfg(feature = "qlog")]
+            None,
+            now,
+        );
+        let was_probing = recovery.check_consecutive_probe_timeout();
+
+        recovery.on_pkt_num_space_discarded(SpaceId::Handshake, &mut spaces, status, now);
+
+        assert_eq!(
+            (was_probing, recovery.check_consecutive_probe_timeout()),
+            (true, false),
+            "QuicSentPacketManager::NeuterUnencryptedPackets and NeuterHandshakePackets reset consecutive_pto_count_ when the Initial or Handshake keys are discarded"
+        );
+    }
+
     fn check_acked_packets(sent: &VecDeque<SentPacket>, acked_ranges: Vec<Range<u64>>) -> bool {
         let ranges_contain = |pkt_num: u64, ranges: Vec<Range<u64>>| {
             for range in &ranges {
@@ -1511,11 +1546,7 @@ mod tests {
         let conf = new_test_recovery_config();
         let mut recovery = Recovery::new(&conf);
         let mut spaces = PacketNumSpaceMap::new();
-        let status = HandshakeStatus {
-            derived_handshake_keys: true,
-            peer_verified_address: true,
-            completed: false,
-        };
+        let status = build_handshake_status(false);
         let mut now = Instant::now();
 
         // Fake sending of packets on Data space.
@@ -1529,7 +1560,7 @@ mod tests {
         // Fake receiving ACK.
         let ack = generate_ack(vec![500..550, 600..650, 700..750, 800..850, 900..950]);
         let mut newly_acked_pkts = Vec::<AckedPacket>::new();
-        _ = recovery.detect_acked_packets(
+        recovery.detect_acked_packets(
             &ack,
             spaces.get_mut(SpaceId::Data).unwrap(),
             &mut newly_acked_pkts,
@@ -1541,7 +1572,7 @@ mod tests {
         ));
         // Fake receiving next ACK.
         let ack = generate_ack(vec![550..600, 650..700, 750..800, 850..900]);
-        _ = recovery.detect_acked_packets(
+        recovery.detect_acked_packets(
             &ack,
             spaces.get_mut(SpaceId::Data).unwrap(),
             &mut newly_acked_pkts,
@@ -1569,7 +1600,7 @@ mod tests {
 
         // Got ACKs with no intersection.
         let ack = generate_ack(vec![0..100, 1000..1100]);
-        _ = recovery.detect_acked_packets(
+        recovery.detect_acked_packets(
             &ack,
             spaces.get_mut(SpaceId::Data).unwrap(),
             &mut newly_acked_pkts,
@@ -1582,7 +1613,7 @@ mod tests {
 
         // Got ACKs with partial overlapping.
         let ack = generate_ack(vec![50..150, 950..1050]);
-        _ = recovery.detect_acked_packets(
+        recovery.detect_acked_packets(
             &ack,
             spaces.get_mut(SpaceId::Data).unwrap(),
             &mut newly_acked_pkts,
@@ -1595,7 +1626,7 @@ mod tests {
 
         // Packets with a lower number got acked.
         let ack = generate_ack(vec![100..200, 300..400]);
-        _ = recovery.detect_acked_packets(
+        recovery.detect_acked_packets(
             &ack,
             spaces.get_mut(SpaceId::Data).unwrap(),
             &mut newly_acked_pkts,
@@ -1614,23 +1645,19 @@ mod tests {
         let conf = new_test_recovery_config();
         let mut recovery = Recovery::new(&conf);
         let mut spaces = PacketNumSpaceMap::new();
-        let status = HandshakeStatus {
-            derived_handshake_keys: true,
-            peer_verified_address: true,
-            completed: true,
-        };
+        let status = build_handshake_status(true);
         let mut now = Instant::now();
 
-        // Fake sending of packets 1, 3, 4 and 5 on Data space.
         for pkt_num in [1, 3, 4, 5] {
             let sent_pkt = new_test_sent_packet(pkt_num, 1000, now);
             recovery.on_packet_sent(sent_pkt, SpaceId::Data, &mut spaces, status, now);
         }
         now += Duration::from_millis(100);
+        let newest_packet = 5..6;
+        let lost_packet = 1..2;
 
-        // Packet 1 is declared lost by the reordering threshold when packet 5 is acked.
         let (lost_pkts, lost_bytes) = recovery.on_ack_received(
-            &generate_ack(vec![5..6]),
+            &generate_ack(vec![newest_packet]),
             0,
             SpaceId::Data,
             &mut spaces,
@@ -1643,9 +1670,8 @@ mod tests {
         assert_eq!(recovery.bytes_in_flight, 2000);
         assert_eq!(recovery.ack_eliciting_in_flight, 2);
 
-        // A late ACK of the lost packet does not take it out of the flight a second time.
         recovery.on_ack_received(
-            &generate_ack(vec![1..2]),
+            &generate_ack(vec![lost_packet]),
             0,
             SpaceId::Data,
             &mut spaces,
@@ -1669,11 +1695,7 @@ mod tests {
         let mut recovery = Recovery::new(&conf);
         let mut spaces = PacketNumSpaceMap::new();
         let space_id = SpaceId::Handshake;
-        let status = HandshakeStatus {
-            derived_handshake_keys: true,
-            peer_verified_address: true,
-            completed: false,
-        };
+        let status = build_handshake_status(false);
         let mut now = Instant::now();
         let cwnd_before_ack = recovery.congestion.congestion_window();
 
@@ -1706,48 +1728,301 @@ mod tests {
         Ok(())
     }
 
-    const MAX_PTO_UT: Duration = Duration::from_secs(30);
+    const PROBE_TIMEOUT_ROUNDS: usize = 4;
 
-    fn calculate_pto_with_count(count: usize) -> (Duration, Duration) {
-        let mut conf = new_test_recovery_config();
-        conf.pto_linear_factor = 2;
-        conf.max_pto = MAX_PTO_UT;
-        let mut recovery = Recovery::new(&conf);
-        recovery.pto_count = count;
+    fn send_test_packet(
+        recovery: &mut Recovery,
+        spaces: &mut PacketNumSpaceMap,
+        space_id: SpaceId,
+        status: HandshakeStatus,
+        time: Instant,
+    ) -> u64 {
+        let pkt_num = spaces.next_pkt_num();
+        spaces.get_mut(space_id).unwrap().next_pkt_num = pkt_num + 1;
+        recovery.on_packet_sent(
+            new_test_sent_packet(pkt_num, 1200, time),
+            space_id,
+            spaces,
+            status,
+            time,
+        );
+        pkt_num
+    }
 
-        let duration = recovery.calculate_pto();
-        (duration, recovery.pto_with_ack_delay(duration))
+    fn acknowledge_test_packets(
+        recovery: &mut Recovery,
+        spaces: &mut PacketNumSpaceMap,
+        pkt_nums: Range<u64>,
+        ack_delay: u64,
+        status: HandshakeStatus,
+        time: Instant,
+    ) {
+        recovery
+            .on_ack_received(
+                &generate_ack(vec![pkt_nums]),
+                ack_delay,
+                SpaceId::Data,
+                spaces,
+                status,
+                #[cfg(feature = "qlog")]
+                None,
+                time,
+            )
+            .unwrap();
+    }
+
+    fn fire_test_timer(
+        recovery: &mut Recovery,
+        spaces: &mut PacketNumSpaceMap,
+        status: HandshakeStatus,
+    ) -> Instant {
+        let now = recovery.loss_detection_timer().unwrap();
+        recovery.on_loss_detection_timeout(
+            SpaceId::Data,
+            spaces,
+            status,
+            #[cfg(feature = "qlog")]
+            None,
+            now,
+        );
+        now
+    }
+
+    fn follow_initial_probe_timeouts(conf: &RecoveryConfig) -> (Vec<Duration>, Vec<u64>) {
+        let mut recovery = Recovery::new(conf);
+        let mut spaces = PacketNumSpaceMap::new();
+        let status = HandshakeStatus {
+            derived_handshake_keys: false,
+            peer_verified_address: false,
+            confirmed: false,
+            holds_undecryptable_packets: false,
+        };
+        let start = Instant::now();
+        let mut now = start;
+        let mut deadlines = Vec::new();
+        let mut pkt_nums = Vec::new();
+        for _ in 0..PROBE_TIMEOUT_ROUNDS {
+            pkt_nums.push(send_test_packet(
+                &mut recovery,
+                &mut spaces,
+                SpaceId::Initial,
+                status,
+                now,
+            ));
+            now = fire_test_timer(&mut recovery, &mut spaces, status);
+            deadlines.push(now - start);
+        }
+        (deadlines, pkt_nums)
     }
 
     #[test]
-    fn calculate_pto() -> Result<()> {
+    fn probe_timeouts_without_rtt_samples_double_from_three_default_initial_rtts() {
         assert_eq!(
-            calculate_pto_with_count(0),
+            follow_initial_probe_timeouts(&new_test_recovery_config()),
             (
-                Duration::from_millis(999),  // 999 * 2 ^ ( 2 - 2)
-                Duration::from_millis(1099)  // (999 + 100) * 2 ^ 0, max_ack_delay is 100ms.
-            )
+                Vec::from([300, 900, 2_100, 4_500].map(Duration::from_millis)),
+                vec![1, 3, 5, 7]
+            ),
+            "QuicSentPacketManager::GetProbeTimeoutDelay without an RTT sample is max(kPtoMultiplierWithoutRttSamples * initial_rtt, kMinHandshakeTimeoutMs) << consecutive_pto_count_ with RttStats::initial_rtt_ at kInitialRttMs, armed from the last in-flight packet, and QuicConnection::OnRetransmissionAlarm skips one packet number on every PTO"
+        );
+    }
+
+    #[test]
+    fn probe_timeouts_without_rtt_samples_start_from_the_bounded_cached_estimate() {
+        let schedules = [Duration::from_micros(4_500), Duration::from_millis(48)].map(|estimate| {
+            let mut config = crate::Config::new().unwrap();
+            config.set_initial_rtt_estimate(estimate);
+            follow_initial_probe_timeouts(&config.recovery).0
+        });
+
+        assert_eq!(
+            schedules,
+            [
+                Vec::from([30, 90, 210, 450].map(Duration::from_millis)),
+                Vec::from([144, 432, 1_008, 2_160].map(Duration::from_millis)),
+            ],
+            "QuicSessionPool::ConfigureInitialRttEstimate sends the cached smoothed RTT and QuicSentPacketManager::SetInitialRtt bounds it to kMinUntrustedInitialRoundTripTimeUs before it replaces kInitialRttMs in the probe timeout"
+        );
+    }
+
+    #[test]
+    fn probe_timeouts_with_rtt_samples_add_twice_the_mean_deviation_and_the_peer_max_ack_delay() {
+        let mut conf = new_test_recovery_config();
+        conf.max_ack_delay = Duration::from_millis(25);
+        let mut recovery = Recovery::new(&conf);
+        let mut spaces = PacketNumSpaceMap::new();
+        let status = build_handshake_status(true);
+        let start = Instant::now();
+        let first_pkt_num =
+            send_test_packet(&mut recovery, &mut spaces, SpaceId::Data, status, start);
+        acknowledge_test_packets(
+            &mut recovery,
+            &mut spaces,
+            first_pkt_num..first_pkt_num + 1,
+            5_000,
+            status,
+            start + Duration::from_millis(40),
+        );
+        let mut deadlines = Vec::new();
+        for sent in [50, 140] {
+            let now = start + Duration::from_millis(sent);
+            send_test_packet(&mut recovery, &mut spaces, SpaceId::Data, status, now);
+            deadlines.push(recovery.loss_detection_timer().unwrap() - start);
+        }
+        for _ in 0..2 {
+            let now = fire_test_timer(&mut recovery, &mut spaces, status);
+            send_test_packet(&mut recovery, &mut spaces, SpaceId::Data, status, now);
+            deadlines.push(recovery.loss_detection_timer().unwrap() - start);
+        }
+
+        assert_eq!(
+            deadlines,
+            [155, 200, 410, 830].map(Duration::from_millis),
+            "QuicSentPacketManager::GetProbeTimeoutDelay with an RTT sample is (smoothed_rtt + max(kPtoRttvarMultiplier * mean_deviation, kAlarmGranularity) + peer_max_ack_delay for application data) << consecutive_pto_count_, and GetRetransmissionTime holds the first application data PTO at least kFirstPtoSrttMultiplier * SmoothedOrInitialRtt after the last in-flight packet"
+        );
+    }
+
+    #[test]
+    fn only_a_newly_acknowledged_largest_packet_resets_the_probe_timeout_count() {
+        let mut recovery = Recovery::new(&new_test_recovery_config());
+        let mut spaces = PacketNumSpaceMap::new();
+        let status = build_handshake_status(true);
+        let start = Instant::now();
+        let first_pkt_num =
+            send_test_packet(&mut recovery, &mut spaces, SpaceId::Data, status, start);
+        send_test_packet(&mut recovery, &mut spaces, SpaceId::Data, status, start);
+        let largest_pkt_num =
+            send_test_packet(&mut recovery, &mut spaces, SpaceId::Data, status, start);
+        acknowledge_test_packets(
+            &mut recovery,
+            &mut spaces,
+            largest_pkt_num..largest_pkt_num + 1,
+            0,
+            status,
+            start + Duration::from_millis(50),
+        );
+        fire_test_timer(&mut recovery, &mut spaces, status);
+        let probed_pkt_num = send_test_packet(
+            &mut recovery,
+            &mut spaces,
+            SpaceId::Data,
+            status,
+            start + Duration::from_millis(60),
+        );
+        let now = fire_test_timer(&mut recovery, &mut spaces, status);
+        let probed = recovery.check_consecutive_probe_timeout();
+        acknowledge_test_packets(
+            &mut recovery,
+            &mut spaces,
+            first_pkt_num..largest_pkt_num + 1,
+            0,
+            status,
+            now + Duration::from_millis(10),
+        );
+        let probed_after_late_ack = recovery.check_consecutive_probe_timeout();
+        acknowledge_test_packets(
+            &mut recovery,
+            &mut spaces,
+            probed_pkt_num..probed_pkt_num + 1,
+            0,
+            status,
+            now + Duration::from_millis(20),
         );
 
         assert_eq!(
-            calculate_pto_with_count(2),
             (
-                Duration::from_millis(999),  // 999 * 2 ^ 0
-                Duration::from_millis(1099)  // (999 + 100) * 2 ^ 0
-            )
+                probed,
+                probed_after_late_ack,
+                recovery.check_consecutive_probe_timeout()
+            ),
+            (true, true, false),
+            "QuicSentPacketManager::PostProcessNewlyAckedPackets resets consecutive_pto_count_ only when MaybeUpdateRTT took a sample from a largest acked packet that was still unacked, not when an ACK newly acknowledges packets declared lost below an already acknowledged largest"
         );
+    }
+
+    #[test]
+    fn the_ack_delay_is_capped_at_the_peer_max_ack_delay_only_once_the_handshake_is_confirmed() {
+        let samples = [false, true].map(|confirmed| {
+            let mut conf = new_test_recovery_config();
+            conf.max_ack_delay = Duration::from_millis(25);
+            let mut recovery = Recovery::new(&conf);
+            let mut spaces = PacketNumSpaceMap::new();
+            let status = build_handshake_status(confirmed);
+            let start = Instant::now();
+            for (sent, acknowledged, ack_delay) in [(0, 100, 0), (100, 280, 60_000)] {
+                let pkt_num = send_test_packet(
+                    &mut recovery,
+                    &mut spaces,
+                    SpaceId::Data,
+                    status,
+                    start + Duration::from_millis(sent),
+                );
+                acknowledge_test_packets(
+                    &mut recovery,
+                    &mut spaces,
+                    pkt_num..pkt_num + 1,
+                    ack_delay,
+                    status,
+                    start + Duration::from_millis(acknowledged),
+                );
+            }
+            recovery.rtt.latest_rtt()
+        });
 
         assert_eq!(
-            calculate_pto_with_count(3),
-            (
-                Duration::from_millis(1998), // 999 * 2 ^ ( 2 - 2)
-                Duration::from_millis(2198)  // (999 + 100) * 2 ^ ( 3 - 2)
-            )
+            samples,
+            [120, 155].map(Duration::from_millis),
+            "QuicSentPacketManager::OnAckFrameStart lowers ack_delay_time to peer_max_ack_delay only once handshake_finished_, and RttStats::UpdateRtt subtracts it while the sample stays at least ack_delay above min_rtt_"
         );
+    }
 
-        // PTO reach the upper limit.
-        assert_eq!(calculate_pto_with_count(100), (MAX_PTO_UT, MAX_PTO_UT));
+    #[test]
+    fn application_data_does_not_arm_or_postpone_the_probe_timeout_before_the_handshake_is_confirmed()
+     {
+        let mut recovery = Recovery::new(&new_test_recovery_config());
+        let mut spaces = PacketNumSpaceMap::new();
+        let start = Instant::now();
+        let mut deadlines = Vec::new();
+        for (sent, confirmed) in [(0, false), (100, false), (250, true)] {
+            send_test_packet(
+                &mut recovery,
+                &mut spaces,
+                SpaceId::Data,
+                build_handshake_status(confirmed),
+                start + Duration::from_millis(sent),
+            );
+            deadlines.push(recovery.loss_detection_timer().unwrap() - start);
+        }
 
-        Ok(())
+        assert_eq!(
+            deadlines,
+            [300, 300, 400].map(Duration::from_millis),
+            "QuicSentPacketManager::GetEarliestPacketSentTimeForPto skips application data until handshake_finished_, GetRetransmissionTime then arms from now, and QuicConnection::SetRetransmissionAlarm does not postpone that armed PTO on the client"
+        );
+    }
+
+    #[test]
+    fn an_undecryptable_packet_retransmits_the_client_hello_after_the_alarm_granularity_once() {
+        let mut recovery = Recovery::new(&new_test_recovery_config());
+        let mut spaces = PacketNumSpaceMap::new();
+        let status = HandshakeStatus {
+            derived_handshake_keys: false,
+            peer_verified_address: false,
+            confirmed: false,
+            holds_undecryptable_packets: true,
+        };
+        let start = Instant::now();
+        send_test_packet(&mut recovery, &mut spaces, SpaceId::Initial, status, start);
+        let now = fire_test_timer(&mut recovery, &mut spaces, status);
+        send_test_packet(&mut recovery, &mut spaces, SpaceId::Initial, status, now);
+
+        assert_eq!(
+            (
+                now - start,
+                recovery.loss_detection_timer().unwrap() - start
+            ),
+            (Duration::from_millis(1), Duration::from_millis(601)),
+            "QuicConnection::GetRetransmissionDeadline retransmits the ClientHello kAlarmGranularity after a packet it cannot decrypt yet while stats_.pto_count is zero, and that PTO doubles the next probe timeout"
+        );
     }
 }

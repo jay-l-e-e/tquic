@@ -171,9 +171,13 @@ pub struct Connection {
 
     last_activity_time: time::Instant,
 
+    creation_time: time::Instant,
+
+    handshake_timeout: time::Duration,
+
     network_idle_timeout: Option<time::Duration>,
 
-    idle_activity_time: Option<time::Instant>,
+    idle_activity_time: time::Instant,
 
     pending_initial_plaintext: Option<InitialPlaintext>,
 
@@ -193,6 +197,21 @@ fn adjust_client_idle_timeout(timeout: time::Duration) -> time::Duration {
     } else {
         timeout
     }
+}
+
+fn describe_duration(duration: time::Duration) -> String {
+    let microseconds = duration.as_micros();
+    if microseconds >= crate::MICROSECONDS_PER_SECOND
+        && microseconds.is_multiple_of(crate::MICROSECONDS_PER_SECOND)
+    {
+        return format!("{}s", microseconds / crate::MICROSECONDS_PER_SECOND);
+    }
+    if microseconds >= crate::MICROSECONDS_PER_MILLISECOND
+        && microseconds.is_multiple_of(crate::MICROSECONDS_PER_MILLISECOND)
+    {
+        return format!("{}ms", microseconds / crate::MICROSECONDS_PER_MILLISECOND);
+    }
+    format!("{microseconds}us")
 }
 
 pub(crate) fn copy_session_without_early_data(
@@ -265,6 +284,7 @@ impl Connection {
         }
         tls_session.set_trace_id(&trace_id);
 
+        let now = time::Instant::now();
         let mut conn = Connection {
             version: crate::QUIC_VERSION_V1,
             cids,
@@ -294,9 +314,11 @@ impl Connection {
             context: None,
             #[cfg(feature = "qlog")]
             qlog: None,
-            last_activity_time: time::Instant::now(),
+            last_activity_time: now,
+            creation_time: now,
+            handshake_timeout: conf.max_handshake_timeout,
             network_idle_timeout: None,
-            idle_activity_time: None,
+            idle_activity_time: now,
             pending_initial_plaintext: None,
             close_packet_types: None,
             is_close_frame_deferred: false,
@@ -334,17 +356,15 @@ impl Connection {
         conn.flags.insert(DerivedInitialSecrets);
 
         if !conf.max_handshake_timeout.is_zero() {
-            conn.timers.set(
-                Timer::Handshake,
-                time::Instant::now() + conf.max_handshake_timeout,
-            );
+            conn.timers
+                .set(Timer::Handshake, now + conf.max_handshake_timeout);
         }
 
         if !conf.max_idle_timeout_before_handshake.is_zero() {
             conn.network_idle_timeout = Some(adjust_client_idle_timeout(
                 conf.max_idle_timeout_before_handshake,
             ));
-            conn.restart_idle_timer(time::Instant::now());
+            conn.restart_idle_timer(now);
         }
 
         Ok(conn)
@@ -474,7 +494,7 @@ impl Connection {
         let now = time::Instant::now();
 
         // Check close status of connection
-        if self.is_closing() || self.is_draining() || self.is_closed() {
+        if self.is_closing() || self.is_closed() {
             return Err(Error::Done);
         }
 
@@ -529,12 +549,13 @@ impl Connection {
         }
 
         // Decrypt packet header
-        let key = self.tls_session.get_keys(hdr.pkt_type.to_level()?);
+        let level = hdr.pkt_type.to_level()?;
+        let key = self.tls_session.get_keys(level);
         let key = match &key.open {
             Some(open) => open,
             None => {
                 let pkt = buf[..read + length].to_vec();
-                self.try_buffer_undecryptable_packets(&hdr, pkt, info);
+                self.try_buffer_undecryptable_packets(&hdr, level, pkt, info);
                 return Ok(read + length);
             }
         };
@@ -639,6 +660,9 @@ impl Connection {
             }
 
             self.recv_frame(frame, &hdr, pid, space_id, info.time)?;
+            if self.is_closed() {
+                return Ok(read);
+            }
             let _ = payload.split_to(len);
         }
 
@@ -714,19 +738,6 @@ impl Connection {
                 if space_id == SpaceId::Handshake {
                     self.flags.insert(PeerVerifiedInitialAddress);
                 }
-                if space_id == SpaceId::Data && self.is_established() {
-                    self.flags.insert(PeerVerifiedInitialAddress);
-                    // A client MAY consider the handshake to be confirmed when
-                    // it receives an acknowledgment for a 1-RTT packet. This
-                    // can be implemented by recording the lowest packet number
-                    // sent with 1-RTT keys and comparing it to the Largest
-                    // Acknowledged field in any received 1-RTT ACK frame
-                    // See RFC 9001 Section 4.1.2
-                    let space = self.spaces.get(space_id).ok_or(Error::InternalError)?;
-                    if ack_ranges.max() > Some(space.lowest_1rtt_pkt_num) {
-                        self.flags.insert(HandshakeConfirmed);
-                    }
-                }
 
                 // Process acknowledgement
                 let handshake_status = self.handshake_status();
@@ -743,6 +754,19 @@ impl Connection {
                 )?;
                 self.stats.lost_count += lost_pkts;
                 self.stats.lost_bytes += lost_bytes;
+
+                if space_id == SpaceId::Data && self.is_established() {
+                    // A client MAY consider the handshake to be confirmed when
+                    // it receives an acknowledgment for a 1-RTT packet. This
+                    // can be implemented by recording the lowest packet number
+                    // sent with 1-RTT keys and comparing it to the Largest
+                    // Acknowledged field in any received 1-RTT ACK frame
+                    // See RFC 9001 Section 4.1.2
+                    let space = self.spaces.get(space_id).ok_or(Error::InternalError)?;
+                    if ack_ranges.max() >= Some(space.lowest_1rtt_pkt_num) {
+                        self.flags.insert(HandshakeConfirmed);
+                    }
+                }
 
                 // An endpoint MUST discard its Handshake keys when the TLS
                 // handshake is confirmed.
@@ -783,7 +807,6 @@ impl Connection {
             }
 
             Frame::HandshakeDone => {
-                self.flags.insert(PeerVerifiedInitialAddress);
                 self.flags.insert(HandshakeConfirmed);
                 // An endpoint MUST discard its Handshake keys when the TLS
                 // handshake is confirmed.
@@ -880,9 +903,6 @@ impl Connection {
                 self.events.add(Event::NewToken(token));
             }
 
-            // After receiving a CONNECTION_CLOSE frame, endpoints enter the
-            // draining state. While otherwise identical to the closing state,
-            // an endpoint in the draining state MUST NOT send any packets.
             Frame::ConnectionClose {
                 error_code, reason, ..
             } => {
@@ -892,8 +912,7 @@ impl Connection {
                     error_code,
                     reason,
                 });
-                let pto = self.paths.get_active_mut()?.recovery.rtt.pto_base();
-                self.timers.set(Timer::Draining, now + pto * 3);
+                self.flags.insert(Closed);
             }
             Frame::ApplicationClose { error_code, reason } => {
                 self.peer_error = Some(ConnectionError {
@@ -902,8 +921,7 @@ impl Connection {
                     error_code,
                     reason,
                 });
-                let pto = self.paths.get_active_mut()?.recovery.rtt.pto_base();
-                self.timers.set(Timer::Draining, now + pto * 3);
+                self.flags.insert(Closed);
             }
 
             Frame::Stream {
@@ -1074,7 +1092,6 @@ impl Connection {
         Err(Error::Done)
     }
 
-    /// Check and record handshake status.
     fn retransmit_zero_rtt_data(&mut self, now: time::Instant) {
         let handshake_status = self.handshake_status();
         if let Ok(path) = self.paths.get_active_mut() {
@@ -1087,6 +1104,7 @@ impl Connection {
         }
     }
 
+    /// Check and record handshake status.
     fn process_tls_session(&mut self, tls_result: Result<()>, now: time::Instant) -> Result<()> {
         if self.tls_session.check_early_data_rejected()
             && !self.flags.contains(RetransmittedZeroRttData)
@@ -1270,6 +1288,7 @@ impl Connection {
     fn try_buffer_undecryptable_packets(
         &mut self,
         hdr: &PacketHeader,
+        level: Level,
         pkt: Vec<u8>,
         info: &PacketInfo,
     ) {
@@ -1280,8 +1299,17 @@ impl Connection {
             return;
         }
 
-        if self.undecryptable_packets.push(&hdr.pkt_type, pkt, info) {
+        if self.undecryptable_packets.push(level, pkt, info) {
             trace!("{} buffer undecryptable packets: {:?}", self.trace_id, hdr);
+            let handshake_status = self.handshake_status();
+            if let Ok(path) = self.paths.get_active_mut() {
+                path.recovery.set_loss_detection_timer(
+                    path.space_id,
+                    &self.spaces,
+                    handshake_status,
+                    info.time,
+                );
+            }
         } else {
             trace!(
                 "{} key not yet available, drop packet {:?}",
@@ -1292,30 +1320,18 @@ impl Connection {
 
     /// Try to process undecryptable packets.
     fn try_process_undecryptable_packets(&mut self) {
-        if self.undecryptable_packets.all_empty() {
-            return;
-        }
+        let packets = mem::take(&mut self.undecryptable_packets.packets);
+        let (decryptable, undecryptable): (VecDeque<_>, VecDeque<_>) = packets
+            .into_iter()
+            .partition(|packet| self.tls_session.get_keys(packet.level).open.is_some());
+        self.undecryptable_packets.packets = undecryptable;
 
-        let pkt_types = vec![PacketType::Handshake, PacketType::OneRTT];
-
-        for pkt_type in pkt_types {
-            if self.undecryptable_packets.is_empty(&pkt_type) {
-                continue;
-            }
-
-            let level = pkt_type.to_level().unwrap();
-            let key = self.tls_session.get_keys(level);
-            if key.open.is_none() {
-                continue;
-            }
-
-            while let Some((mut pkt, info)) = self.undecryptable_packets.pop(&pkt_type) {
-                if let Err(e) = self.recv(&mut pkt, &info) {
-                    error!(
-                        "{} try process undecryptable packet error {:?} type {:?}",
-                        self.trace_id, e, pkt_type
-                    );
-                }
+        for mut packet in decryptable {
+            if let Err(e) = self.recv(&mut packet.bytes, &packet.info) {
+                error!(
+                    "{} try process undecryptable packet error {:?} level {:?}",
+                    self.trace_id, e, packet.level
+                );
             }
         }
     }
@@ -1613,14 +1629,27 @@ impl Connection {
     }
 
     fn close_silently(&mut self, error_code: u64, reason: &[u8]) {
-        self.local_error = Some(ConnectionError {
-            is_app: false,
-            error_code,
-            frame: None,
-            reason: reason.to_vec(),
-        });
-        self.flags.insert(Closed);
-        self.mark_tickable(true);
+        if self.close(false, error_code, reason).is_ok() {
+            self.flags.insert(Closed);
+        }
+    }
+
+    pub(crate) fn close_on_write_error(&mut self, error: &Error) {
+        let error_code = Error::InternalError.to_wire();
+        match error {
+            Error::MessageTooBig => {
+                if self
+                    .close(false, error_code, crate::MESSAGE_TOO_BIG_CLOSE_REASON)
+                    .is_ok()
+                {
+                    self.flags.insert(ClosingOnWriteError);
+                }
+            }
+            _ => self.close_silently(
+                error_code,
+                format!("Write failed with error: {error}").as_bytes(),
+            ),
+        }
     }
 
     /// Write coalesced multiple QUIC packets to the given buffer which will
@@ -1636,7 +1665,7 @@ impl Connection {
         }
 
         // Check close status of connection
-        if self.is_draining() || self.is_closed() {
+        if self.is_closed() {
             return Err(Error::Done);
         }
 
@@ -1747,11 +1776,9 @@ impl Connection {
             .close_packet_types
             .as_ref()
             .is_some_and(VecDeque::is_empty)
-            && !self.is_draining()
         {
-            let pto = self.paths.get(pid)?.recovery.rtt.pto_base();
-            self.timers
-                .set(Timer::Draining, time::Instant::now() + pto * 3);
+            self.flags.insert(Closed);
+            self.mark_tickable(true);
         }
 
         if done == 0 {
@@ -1763,11 +1790,6 @@ impl Connection {
         // Unit (PMTU), in both directions. Initial packets can even be coalesced
         // with invalid packets, which a receiver will discard.
         // See RFC 9000 Section 14.1
-        //
-        // Expand the payload of all UDP datagrams carrying Initial packets to
-        // at least the smallest allowed maximum datagram size. Sending UDP
-        // datagrams of this size ensures that the network path supports a
-        // reasonable Path Maximum Transmission Unit (PMTU), in both directions.
         let initial_plaintext = self.pending_initial_plaintext.take();
         if has_initial && left > 0 && done < crate::MIN_CLIENT_INITIAL_LEN {
             let pad_len = cmp::min(left, crate::MIN_CLIENT_INITIAL_LEN - done);
@@ -1827,10 +1849,6 @@ impl Connection {
 
         if out.len() < left {
             return Err(Error::InvalidState("buffer too short".into()));
-        }
-
-        if self.is_draining() {
-            return Err(Error::Done);
         }
 
         // Select packet type and encryption level
@@ -2227,21 +2245,11 @@ impl Connection {
         }
 
         // Write PADDING frames
-        if (out.len() - st.written >= 1)
-            && (
-                // To prevent deadlock when the server reaches its anti-amplification
-                // limit, clients MUST send a packet on a Probe Timeout (PTO).
-                // Specifically, the client MUST send an Initial packet in a UDP datagram
-                // that contains at least 1200 bytes if it does not have Handshake keys,
-                // and otherwise send a Handshake packet.
-                (st.is_probe && pkt_type == PacketType::Handshake)
-                // An endpoint MUST expand datagrams that contain a PATH_CHALLENGE or
-                // PATH_RESPONSE frame to at least the smallest allowed maximum datagram
-                // size. This verifies that the path is able to carry datagrams of this
-                // size in both directions.
-                || self.paths.get(path_id)?.need_expand_padding_frames()
-            )
-        {
+        // An endpoint MUST expand datagrams that contain a PATH_CHALLENGE or
+        // PATH_RESPONSE frame to at least the smallest allowed maximum datagram
+        // size. This verifies that the path is able to carry datagrams of this
+        // size in both directions.
+        if (out.len() - st.written >= 1) && self.paths.get(path_id)?.need_expand_padding_frames() {
             let frame = Frame::Paddings {
                 len: out.len() - st.written,
             };
@@ -2276,7 +2284,11 @@ impl Connection {
             .recv_pkt_num_need_ack
             .is_empty();
 
-        if pkt_type != PacketType::ZeroRTT && has_received && !self.is_close_frame_deferred {
+        if pkt_type != PacketType::ZeroRTT
+            && has_received
+            && !self.is_close_frame_deferred
+            && !self.flags.contains(ClosingOnWriteError)
+        {
             self.write_ack_frame(out, st, space_id)?;
         }
 
@@ -2713,10 +2725,6 @@ impl Connection {
             let reason = e.reason[..e.reason.len().min(crate::MAX_CLOSE_REASON_LEN)].to_vec();
             let frame =
                 if e.is_app && matches!(pkt_type, PacketType::Initial | PacketType::Handshake) {
-                    // An application close cannot leave in Initial or Handshake
-                    // packets, so it goes there as a transport close with
-                    // APPLICATION_ERROR and without its reason, as QUICHE sends it.
-                    // See RFC 9000 Section 10.2.3.
                     Frame::ConnectionClose {
                         error_code: Error::ApplicationError.to_wire(),
                         frame_type: 0,
@@ -2924,8 +2932,8 @@ impl Connection {
 
         while let Some(stream_id) = self.streams.peek_sendable() {
             let stream = match self.streams.get_mut(stream_id) {
-                // We should not send frames for streams that were already stopped.
-                Some(s) if !s.send.is_stopped() => s,
+                // We should not send frames for streams whose send side was reset.
+                Some(s) if !s.send.is_reset() => s,
                 _ => {
                     self.streams.remove_sendable();
                     continue;
@@ -3448,9 +3456,7 @@ impl Connection {
     }
 
     fn check_keep_alive_wanted(&self) -> bool {
-        self.is_established()
-            && !self.is_closing()
-            && self.streams.check_local_bidirectional_stream_open()
+        self.is_established() && !self.is_closing() && self.streams.check_keep_alive_wanted()
     }
 
     fn pad_initial_packet(
@@ -3669,40 +3675,33 @@ impl Connection {
             return None;
         }
 
-        let time = if self.is_draining() {
-            // Draining timer takes precedence over all other timers. If it is
-            // set, it means the connection is in draining state and there's
-            // need to process the other timers.
-            self.timers.get(Timer::Draining)
+        // Use the lowest timer among all the other timers
+        match self.paths.min_loss_detection_timer() {
+            Some(time) => self.timers.set(Timer::LossDetection, time),
+            None => self.timers.stop(Timer::LossDetection),
+        }
+        match self.paths.min_pacer_timer() {
+            Some(time) => self.timers.set(Timer::Pacer, time),
+            None => self.timers.stop(Timer::Pacer),
+        }
+        match self.paths.min_path_chal_timer() {
+            Some(time) => self.timers.set(Timer::PathChallenge, time),
+            None => self.timers.stop(Timer::PathChallenge),
+        }
+        match self.spaces.min_ack_timer() {
+            Some(time) => self.timers.set(Timer::Ack, time),
+            None => self.timers.stop(Timer::Ack),
+        }
+        if self.check_keep_alive_wanted() {
+            self.timers.set(
+                Timer::KeepAlive,
+                self.last_activity_time + crate::KEEP_ALIVE_TIMEOUT,
+            );
         } else {
-            // Use the lowest timer among all the other timers
-            match self.paths.min_loss_detection_timer() {
-                Some(time) => self.timers.set(Timer::LossDetection, time),
-                None => self.timers.stop(Timer::LossDetection),
-            }
-            match self.paths.min_pacer_timer() {
-                Some(time) => self.timers.set(Timer::Pacer, time),
-                None => self.timers.stop(Timer::Pacer),
-            }
-            match self.paths.min_path_chal_timer() {
-                Some(time) => self.timers.set(Timer::PathChallenge, time),
-                None => self.timers.stop(Timer::PathChallenge),
-            }
-            match self.spaces.min_ack_timer() {
-                Some(time) => self.timers.set(Timer::Ack, time),
-                None => self.timers.stop(Timer::Ack),
-            }
-            if self.check_keep_alive_wanted() {
-                self.timers.set(
-                    Timer::KeepAlive,
-                    self.last_activity_time + crate::KEEP_ALIVE_TIMEOUT,
-                );
-            } else {
-                self.timers.stop(Timer::KeepAlive);
-            }
+            self.timers.stop(Timer::KeepAlive);
+        }
 
-            self.timers.next_timeout()
-        };
+        let time = self.timers.next_timeout();
 
         // Calculate duration since now.
         let d = time.map(|v| {
@@ -3720,9 +3719,9 @@ impl Connection {
     /// Process timeout event on the connection.
     pub(crate) fn on_timeout(&mut self, now: time::Instant) {
         for timer in Timer::iter() {
-            if !self.timers.is_expired(timer, now) {
+            let Some(deadline) = self.timers.get(timer).filter(|deadline| *deadline <= now) else {
                 continue;
-            }
+            };
             trace!("{} timer {:?} timeout", self.trace_id, timer);
 
             let handshake_status = self.handshake_status();
@@ -3780,12 +3779,16 @@ impl Connection {
                 }
 
                 Timer::Idle => {
-                    info!("{} idle timeout", self.trace_id);
-                    self.flags.insert(Closed);
-                    self.flags.insert(IdleTimeout);
+                    if self
+                        .timers
+                        .get(Timer::Handshake)
+                        .is_some_and(|handshake_deadline| deadline > handshake_deadline)
+                    {
+                        self.close_on_handshake_timeout(now);
+                    } else {
+                        self.close_on_idle_timeout(deadline, now);
+                    }
                 }
-
-                Timer::Draining => self.flags.insert(Closed),
 
                 Timer::KeyDiscard => self.tls_session.discard_prev_key(),
 
@@ -3798,12 +3801,60 @@ impl Connection {
 
                 Timer::PathChallenge => self.paths.on_path_chal_timeout(now),
 
-                Timer::Handshake => {
-                    info!("{} handshake timeout", self.trace_id);
-                    self.flags.insert(Closed);
-                    self.flags.insert(HandshakeTimeout);
-                }
+                Timer::Handshake => self.close_on_handshake_timeout(now),
             }
+        }
+    }
+
+    fn close_on_handshake_timeout(&mut self, now: time::Instant) {
+        info!("{} handshake timeout", self.trace_id);
+        let reason = format!(
+            "{}:Handshake timeout expired after {}. Timeout:{} {}",
+            crate::HANDSHAKE_TIMEOUT_ERROR,
+            describe_duration(now.saturating_duration_since(self.creation_time)),
+            describe_duration(self.handshake_timeout),
+            self.undecryptable_packets.describe()
+        );
+        self.close_on_network_timeout(HandshakeTimeout, &reason, true);
+    }
+
+    fn close_on_idle_timeout(&mut self, deadline: time::Instant, now: time::Instant) {
+        info!("{} idle timeout", self.trace_id);
+        let mut reason = format!(
+            "{}:No recent network activity after {}. Timeout:{}",
+            crate::NETWORK_IDLE_TIMEOUT_ERROR,
+            describe_duration(now.saturating_duration_since(self.idle_activity_time)),
+            describe_duration(deadline.saturating_duration_since(self.idle_activity_time))
+        );
+        if !self.is_established() {
+            reason.push(' ');
+            reason.push_str(&self.undecryptable_packets.describe());
+        }
+        let has_consecutive_probe_timeout = self
+            .paths
+            .iter()
+            .any(|(_, path)| path.recovery.check_consecutive_probe_timeout());
+        let is_kept_alive = self.streams.check_keep_alive_wanted();
+        if is_kept_alive && !has_consecutive_probe_timeout {
+            reason.push_str(", ");
+            reason.push_str(&self.streams.describe(now));
+        }
+        let is_sent = !self.flags.contains(ConfigNegotiated)
+            || has_consecutive_probe_timeout
+            || is_kept_alive;
+        self.close_on_network_timeout(IdleTimeout, &reason, is_sent);
+    }
+
+    fn close_on_network_timeout(&mut self, timeout: ConnectionFlags, reason: &str, is_sent: bool) {
+        if self
+            .close(false, Error::NoError.to_wire(), reason.as_bytes())
+            .is_err()
+        {
+            return;
+        }
+        self.flags.insert(timeout);
+        if !is_sent {
+            self.flags.insert(Closed);
         }
     }
 
@@ -3839,7 +3890,7 @@ impl Connection {
         // current Probe Timeout (PTO).
         // See RFC 9000 Section 10.1
         let path_pto = match self.paths.get_active_mut() {
-            Ok(p) => p.recovery.rtt.pto_base(),
+            Ok(p) => p.recovery.probe_timeout_interval(SpaceId::Data),
             Err(_) => time::Duration::ZERO,
         };
         let idle_timeout = cmp::max(idle_timeout, 3 * path_pto);
@@ -3848,13 +3899,14 @@ impl Connection {
     }
 
     fn restart_idle_timer(&mut self, now: time::Instant) {
-        self.idle_activity_time = Some(now);
+        self.idle_activity_time = now;
         if let Some(idle_timeout) = self.idle_timeout() {
             self.timers.set(Timer::Idle, now + idle_timeout);
         }
     }
 
     fn update_network_timeouts(&mut self) {
+        self.flags.insert(ConfigNegotiated);
         if self.network_idle_timeout.is_none() {
             return;
         }
@@ -3869,11 +3921,11 @@ impl Connection {
         self.network_idle_timeout = Some(adjust_client_idle_timeout(time::Duration::from_millis(
             negotiated,
         )));
-        match (self.idle_activity_time, self.idle_timeout()) {
-            (Some(activity), Some(idle_timeout)) => {
-                self.timers.set(Timer::Idle, activity + idle_timeout)
-            }
-            _ => self.timers.stop(Timer::Idle),
+        match self.idle_timeout() {
+            Some(idle_timeout) => self
+                .timers
+                .set(Timer::Idle, self.idle_activity_time + idle_timeout),
+            None => self.timers.stop(Timer::Idle),
         }
     }
 
@@ -3960,14 +4012,6 @@ impl Connection {
         self.tls_session.early_data_reason_string()
     }
 
-    /// Check whether the connection is draining.
-    ///
-    /// If true, the connection object can not yet be dropped, but no data can
-    /// be sent or received.
-    pub fn is_draining(&self) -> bool {
-        self.timers.get(Timer::Draining).is_some()
-    }
-
     /// Check whether the connection is closing.
     pub fn is_closing(&self) -> bool {
         self.local_error.is_some()
@@ -3997,7 +4041,7 @@ impl Connection {
 
     /// Close the connection.
     pub fn close(&mut self, app: bool, err: u64, reason: &[u8]) -> Result<()> {
-        if self.is_closed() || self.is_draining() {
+        if self.is_closed() {
             return Err(Error::Done);
         }
 
@@ -4017,18 +4061,12 @@ impl Connection {
 
     /// Mark the connection as stateless reset by the peer.
     pub(crate) fn reset(&mut self) {
-        if self.is_closed() || self.is_draining() {
+        if self.is_closed() {
             return;
         }
 
-        // The connection is reset by the peer and it MUST enter the draining
-        // period and not send any further packets on this connection.
         self.flags.insert(GotReset);
-        if let Ok(p) = self.paths.get_active_mut() {
-            let pto = p.recovery.rtt.pto_base();
-            let now = time::Instant::now();
-            self.timers.set(Timer::Draining, now + pto * 3);
-        }
+        self.flags.insert(Closed);
     }
 
     /// Returns the error from the peer, if any.
@@ -4086,8 +4124,11 @@ impl Connection {
 
         HandshakeStatus {
             derived_handshake_keys: keys.seal.is_some() && keys.open.is_some(),
-            peer_verified_address: self.flags.contains(PeerVerifiedInitialAddress),
-            completed: self.is_established(),
+            peer_verified_address: self.flags.contains(PeerVerifiedInitialAddress)
+                || self.is_confirmed(),
+            confirmed: self.is_confirmed(),
+            holds_undecryptable_packets: keys.open.is_none()
+                && !self.undecryptable_packets.packets.is_empty(),
         }
     }
 
@@ -4484,6 +4525,10 @@ impl Connection {
         self.streams.stream_finished(stream_id)
     }
 
+    pub(crate) fn stream_fin_received(&self, stream_id: u64) -> bool {
+        self.streams.stream_fin_received(stream_id)
+    }
+
     /// Set user context for a stream.
     pub fn stream_set_context<T: Any + Send + Sync>(
         &mut self,
@@ -4531,7 +4576,6 @@ impl Connection {
     pub(crate) fn resume_verified_handshake(&mut self) {
         if !self.tls_session.check_certificate_verification_settled()
             || self.is_closing()
-            || self.is_draining()
             || self.is_closed()
         {
             return;
@@ -4548,17 +4592,11 @@ impl Connection {
 
     /// Client start handshake.
     pub(crate) fn start_handshake(&mut self) -> Result<()> {
-        let result = match self.tls_session.process() {
+        match self.tls_session.process() {
             Ok(_) => Ok(()),
             Err(Error::Done) => Ok(()),
             Err(e) => Err(e),
-        };
-
-        if result.is_ok() && self.tls_session.is_in_early_data() {
-            self.update_network_timeouts();
         }
-
-        result
     }
 
     /// Return an endpoint-facing event.
@@ -4829,7 +4867,7 @@ impl CryptoStreams {
                 self.streams[0] = CryptoStreams::new_stream();
             }
             Level::Handshake => {
-                self.streams[0] = CryptoStreams::new_stream();
+                self.streams[1] = CryptoStreams::new_stream();
             }
             _ => (),
         }
@@ -4847,74 +4885,61 @@ impl CryptoStreams {
 
 /// Collection of packets which were received before decryption keys are available.
 struct UndecryptablePackets {
-    zerortt_pkts: VecDeque<(Vec<u8>, PacketInfo)>,
-    handshake_pkts: VecDeque<(Vec<u8>, PacketInfo)>,
-    onertt_pkts: VecDeque<(Vec<u8>, PacketInfo)>,
+    packets: VecDeque<UndecryptablePacket>,
     capacity: usize,
+}
+
+struct UndecryptablePacket {
+    level: Level,
+    bytes: Vec<u8>,
+    info: PacketInfo,
 }
 
 impl UndecryptablePackets {
     fn new(capacity: usize) -> Self {
         Self {
-            zerortt_pkts: VecDeque::with_capacity(capacity),
-            handshake_pkts: VecDeque::with_capacity(capacity),
-            onertt_pkts: VecDeque::with_capacity(capacity),
+            packets: VecDeque::with_capacity(capacity),
             capacity,
         }
     }
 
-    fn push(&mut self, pkt_type: &PacketType, pkt: Vec<u8>, info: &PacketInfo) -> bool {
-        match pkt_type {
-            PacketType::ZeroRTT => {
-                if self.zerortt_pkts.len() > self.capacity {
-                    false
-                } else {
-                    self.zerortt_pkts.push_back((pkt, *info));
-                    true
-                }
-            }
-            PacketType::Handshake => {
-                if self.handshake_pkts.len() > self.capacity {
-                    false
-                } else {
-                    self.handshake_pkts.push_back((pkt, *info));
-                    true
-                }
-            }
-            PacketType::OneRTT => {
-                if self.onertt_pkts.len() > self.capacity {
-                    false
-                } else {
-                    self.onertt_pkts.push_back((pkt, *info));
-                    true
-                }
-            }
-            _ => false,
+    fn push(&mut self, level: Level, bytes: Vec<u8>, info: &PacketInfo) -> bool {
+        if self.packets.len() >= self.capacity {
+            return false;
         }
+        self.packets.push_back(UndecryptablePacket {
+            level,
+            bytes,
+            info: *info,
+        });
+        true
     }
 
-    fn pop(&mut self, pkt_type: &PacketType) -> Option<(Vec<u8>, PacketInfo)> {
-        match pkt_type {
-            PacketType::ZeroRTT => self.zerortt_pkts.pop_front(),
-            PacketType::Handshake => self.handshake_pkts.pop_front(),
-            PacketType::OneRTT => self.onertt_pkts.pop_front(),
-            _ => None,
-        }
+    fn describe(&self) -> String {
+        let packets: String = self
+            .packets
+            .iter()
+            .map(|packet| {
+                format!(
+                    "[{}, {}]",
+                    describe_encryption_level(packet.level),
+                    packet.bytes.len()
+                )
+            })
+            .collect();
+        format!(
+            "num_undecryptable_packets: {} {{{packets}}}",
+            self.packets.len()
+        )
     }
+}
 
-    fn is_empty(&self, pkt_type: &PacketType) -> bool {
-        match pkt_type {
-            PacketType::ZeroRTT => self.zerortt_pkts.is_empty(),
-            PacketType::Handshake => self.handshake_pkts.is_empty(),
-            PacketType::OneRTT => self.onertt_pkts.is_empty(),
-            _ => true,
-        }
-    }
-
-    fn all_empty(&self) -> bool {
-        self.zerortt_pkts.is_empty()
-            && self.handshake_pkts.is_empty()
-            && self.onertt_pkts.is_empty()
+fn describe_encryption_level(level: Level) -> &'static str {
+    match level {
+        Level::Initial => "ENCRYPTION_INITIAL",
+        Level::ZeroRTT => "ENCRYPTION_ZERO_RTT",
+        Level::Handshake => "ENCRYPTION_HANDSHAKE",
+        Level::OneRTT => "ENCRYPTION_FORWARD_SECURE",
     }
 }
 
@@ -4993,6 +5018,10 @@ enum ConnectionFlags {
     SentHandshakePacket = 1 << 22,
 
     RetransmittedZeroRttData = 1 << 23,
+
+    ClosingOnWriteError = 1 << 24,
+
+    ConfigNegotiated = 1 << 25,
 }
 
 /// Statistics about a QUIC connection.
@@ -5080,8 +5109,9 @@ struct HandshakeStatus {
     /// Whether the peer has verified local initial address.
     peer_verified_address: bool,
 
-    /// whether the connection handshake is complete.
-    completed: bool,
+    confirmed: bool,
+
+    holds_undecryptable_packets: bool,
 }
 
 mod chaos;
@@ -5098,8 +5128,12 @@ pub(crate) mod timer;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Endpoint;
+    use crate::PacketSendHandler;
+    use crate::TransportHandler;
     use crate::ranges::RangeSet;
     use crate::tls::Algorithm;
+    use crate::tls::Seal;
     use crate::tls::TlsConfig;
     use crate::tls::key;
 
@@ -5251,6 +5285,28 @@ mod tests {
     const FOUR_BYTE_GAP_PACKET_SPACING: u64 = 16_386;
 
     const H3_GENERAL_PROTOCOL_ERROR: u64 = 0x101;
+
+    const WINDOWS_MESSAGE_TOO_BIG_CLOSE_REASON: &[u8] =
+        b"27:Write failed with error: -142 (Unknown error)";
+
+    const PEER_TRANSPORT_ERROR_CODE: u64 = 0xa;
+
+    const PEER_CLOSE_REASON: &[u8] = b"peer close";
+    const SERVER_UNI_STREAM_ID: u64 = 3;
+    const SERVER_ANSWER: &[u8] = b"answer";
+    const ADDRESS_TOKEN: &[u8] = b"token";
+
+    const LATER_TRANSPORT_ERROR_CODE: u64 = 0x1;
+
+    const LATER_CLOSE_REASON: &[u8] = b"later close";
+
+    const HANDSHAKE_TIMEOUT_MILLISECONDS: u64 = 10_000;
+
+    const PRE_HANDSHAKE_IDLE_TIMEOUT_MILLISECONDS: u64 = 5_000;
+
+    const UNDECRYPTABLE_PACKET_LIMIT: usize = 10;
+
+    const STREAM_DATA_LIMIT: u64 = 1_500;
 
     fn receive_marked_packet(
         client: &mut Connection,
@@ -5798,7 +5854,7 @@ mod tests {
                 .all(|frame| matches!(frame, Frame::Paddings { .. }))
         );
         assert!(matches!(client.send(&mut next), Err(Error::Done)));
-        assert!(client.is_draining());
+        assert!(client.is_closed());
     }
 
     #[test]
@@ -5844,7 +5900,7 @@ mod tests {
                 .all(|frame| matches!(frame, Frame::Paddings { .. }))
         );
         assert!(matches!(client.send(&mut next), Err(Error::Done)));
-        assert!(client.is_draining());
+        assert!(client.is_closed());
     }
 
     #[test]
@@ -5910,6 +5966,278 @@ mod tests {
                 ) if initial_reason.is_empty() && one_rtt_reason == b"H3_GENERAL_PROTOCOL_ERROR"
             ),
             "RFC 9000 section 10.2.3 turns a CONNECTION_CLOSE of type 0x1d into type 0x1c with APPLICATION_ERROR and no reason phrase in Initial and Handshake packets, as QuicConnection::SendConnectionClosePacket does at those levels, and keeps it in 1-RTT packets; got {initial_frames:?} and {one_rtt_frame:?}"
+        );
+    }
+
+    #[test]
+    fn a_handshake_probe_with_nothing_to_send_again_is_a_ping_without_full_padding_as_chrome_sends_it()
+     {
+        let mut client = create_client();
+        let mut payload = [0; 1500];
+        let mut status = FrameWriteStatus {
+            ack_elicit_required: true,
+            is_probe: true,
+            ..FrameWriteStatus::default()
+        };
+
+        client
+            .send_frames(
+                &mut payload,
+                crate::MIN_CLIENT_INITIAL_LEN,
+                &mut status,
+                PacketType::Handshake,
+                0,
+                true,
+            )
+            .unwrap();
+
+        assert!(
+            matches!(
+                &status.frames[..],
+                [Frame::Ping { pmtu_probe: None }, Frame::Paddings { len }]
+                    if status.written == crate::MIN_PAYLOAD_LEN && *len == crate::MIN_PAYLOAD_LEN - 1
+            ),
+            "QuicConnection::SendPingAtLevel sends a PING control frame, and QuicPacketCreator::MaybeAddPadding drops full padding from a packet whose fate is COALESCE, which GetSerializedPacketFate gives every packet before the handshake is confirmed; got {:?}",
+            status.frames
+        );
+    }
+
+    #[test]
+    fn a_message_too_big_write_error_sends_one_connection_close_without_an_ack_and_closes() {
+        let mut client = create_client();
+
+        send_client_hello(&mut client);
+        client
+            .spaces
+            .get_mut(SpaceId::Initial)
+            .unwrap()
+            .recv_pkt_num_need_ack
+            .add_elem(0);
+        client.close_on_write_error(&Error::MessageTooBig);
+
+        let mut datagram = [0; 1500];
+        let (written, _) = client.send(&mut datagram).unwrap();
+        let (_, frames) = open_initial_packet(&mut datagram[..written]);
+        let mut next = [0; 1500];
+
+        assert_eq!(written, crate::MIN_CLIENT_INITIAL_LEN);
+        assert!(
+            matches!(
+                &frames[0],
+                Frame::ConnectionClose { error_code: 0x1, frame_type: 0, reason: close_reason }
+                    if close_reason == WINDOWS_MESSAGE_TOO_BIG_CLOSE_REASON
+            ),
+            "QuicConnection::OnWriteError closes with QUIC_PACKET_WRITE_ERROR, INTERNAL_ERROR on the wire, and sends the CONNECTION_CLOSE when the error is the writer's MessageTooBigErrorCode, ERR_MSG_TOO_BIG, whose reason GenerateErrorString prefixes with 27 and the Windows C runtime's strerror(-142) describes as Unknown error on every host, and SendConnectionClosePacket bundles no ACK with a QUIC_PACKET_WRITE_ERROR close; got {frames:?}"
+        );
+        assert!(
+            frames[1..]
+                .iter()
+                .all(|frame| matches!(frame, Frame::Paddings { .. }))
+        );
+        assert!(matches!(client.send(&mut next), Err(Error::Done)));
+        assert_eq!((client.is_closed(), client.timeout()), (true, None));
+    }
+
+    #[test]
+    fn a_write_error_on_a_closing_connection_keeps_the_close_it_is_sending() {
+        let mut client = create_client();
+
+        send_client_hello(&mut client);
+        client.close(false, 0, b"70:net error").unwrap();
+        client.close_on_write_error(&Error::MessageTooBig);
+        client.close_on_write_error(&Error::IoError(String::new()));
+
+        assert_eq!(
+            (
+                client.local_error().map(|error| error.reason.clone()),
+                client.is_closed(),
+                client.flags.contains(ConnectionFlags::ClosingOnWriteError)
+            ),
+            (Some(b"70:net error".to_vec()), false, false),
+            "QuicConnection::CloseConnection returns at once on a connection that is no longer connected, so a write error while the connection closes changes neither its close nor how it closes"
+        );
+    }
+
+    #[test]
+    fn a_close_from_the_peer_ends_the_connection_at_once_without_a_draining_period() {
+        for (frame, is_app, error_code) in [
+            (
+                Frame::ConnectionClose {
+                    error_code: PEER_TRANSPORT_ERROR_CODE,
+                    frame_type: 0,
+                    reason: PEER_CLOSE_REASON.to_vec(),
+                },
+                false,
+                PEER_TRANSPORT_ERROR_CODE,
+            ),
+            (
+                Frame::ApplicationClose {
+                    error_code: H3_GENERAL_PROTOCOL_ERROR,
+                    reason: PEER_CLOSE_REASON.to_vec(),
+                },
+                true,
+                H3_GENERAL_PROTOCOL_ERROR,
+            ),
+        ] {
+            let mut client = create_client();
+            let hdr = PacketHeader {
+                pkt_type: PacketType::Initial,
+                version: client.version,
+                dcid: ConnectionId::default(),
+                scid: ConnectionId::default(),
+                pkt_num: 0,
+                pkt_num_len: 1,
+                token: None,
+                key_phase: false,
+            };
+            let mut datagram = [0; 1500];
+
+            send_client_hello(&mut client);
+            client
+                .recv_frame(frame, &hdr, 0, SpaceId::Initial, time::Instant::now())
+                .unwrap();
+
+            assert_eq!(
+                (
+                    client.is_closed(),
+                    client.peer_error().map(|error| (
+                        error.is_app,
+                        error.error_code,
+                        error.reason.clone()
+                    )),
+                    client.timeout(),
+                    matches!(client.send(&mut datagram), Err(Error::Done)),
+                ),
+                (
+                    true,
+                    Some((is_app, error_code, PEER_CLOSE_REASON.to_vec())),
+                    None,
+                    true
+                ),
+                "QuicConnection::OnConnectionCloseFrame tears the connection down at once through TearDownLocalConnectionState with ConnectionCloseSource::FROM_PEER: no draining period, no timer left and nothing more to send"
+            );
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum HandlerCall {
+        NewToken(Vec<u8>),
+        Readable(u64, Vec<u8>),
+        Closed,
+    }
+
+    struct CallRecorder {
+        calls: Rc<RefCell<Vec<HandlerCall>>>,
+    }
+
+    impl TransportHandler for CallRecorder {
+        fn on_conn_created(&mut self, _: &mut Connection) {}
+
+        fn on_conn_established(&mut self, _: &mut Connection) {}
+
+        fn on_conn_closed(&mut self, _: &mut Connection) {
+            self.calls.borrow_mut().push(HandlerCall::Closed);
+        }
+
+        fn on_stream_created(&mut self, _: &mut Connection, _: u64) {}
+
+        fn on_stream_readable(&mut self, connection: &mut Connection, stream_id: u64) {
+            let mut buffer = [0; 1500];
+            let (length, _) = connection.stream_read(stream_id, &mut buffer).unwrap();
+
+            self.calls
+                .borrow_mut()
+                .push(HandlerCall::Readable(stream_id, buffer[..length].to_vec()));
+        }
+
+        fn on_stream_writable(&mut self, _: &mut Connection, _: u64) {}
+
+        fn on_stream_closed(&mut self, _: &mut Connection, _: u64) {}
+
+        fn on_new_token(&mut self, _: &mut Connection, token: Vec<u8>) {
+            self.calls.borrow_mut().push(HandlerCall::NewToken(token));
+        }
+    }
+
+    struct DiscardingSender;
+
+    impl PacketSendHandler for DiscardingSender {
+        fn on_packets_send(&self, packets: &[(Vec<u8>, PacketInfo)]) -> Result<usize> {
+            Ok(packets.len())
+        }
+    }
+
+    #[test]
+    fn everything_received_in_one_pass_with_the_close_of_the_peer_is_handed_over_before_it() {
+        let mut config = Config::new().unwrap();
+        let calls = Rc::new(RefCell::new(Vec::new()));
+
+        config.set_tls_config(TlsConfig::new_client_config(vec![b"h3".to_vec()], false).unwrap());
+
+        let mut endpoint = Endpoint::new(
+            Box::new(config),
+            Box::new(CallRecorder {
+                calls: calls.clone(),
+            }),
+            Rc::new(DiscardingSender),
+        );
+        let index = endpoint
+            .connect(
+                "127.0.0.1:50000".parse().unwrap(),
+                "127.0.0.1:443".parse().unwrap(),
+                Some("example.com"),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+
+        endpoint.process_connections().unwrap();
+
+        let client = endpoint.conn_get_mut(index).unwrap();
+        let hdr = PacketHeader {
+            pkt_type: PacketType::OneRTT,
+            version: client.version,
+            dcid: ConnectionId::default(),
+            scid: ConnectionId::default(),
+            pkt_num: 0,
+            pkt_num_len: 1,
+            token: None,
+            key_phase: false,
+        };
+
+        for frame in [
+            Frame::NewToken {
+                token: ADDRESS_TOKEN.to_vec(),
+            },
+            Frame::Stream {
+                stream_id: SERVER_UNI_STREAM_ID,
+                offset: 0,
+                length: SERVER_ANSWER.len(),
+                fin: true,
+                data: Bytes::from_static(SERVER_ANSWER),
+            },
+            Frame::ApplicationClose {
+                error_code: 0,
+                reason: PEER_CLOSE_REASON.to_vec(),
+            },
+        ] {
+            client
+                .recv_frame(frame, &hdr, 0, SpaceId::Data, time::Instant::now())
+                .unwrap();
+        }
+
+        client.mark_tickable(true);
+        endpoint.process_connections().unwrap();
+
+        assert_eq!(
+            calls.take(),
+            vec![
+                HandlerCall::NewToken(ADDRESS_TOKEN.to_vec()),
+                HandlerCall::Readable(SERVER_UNI_STREAM_ID, SERVER_ANSWER.to_vec()),
+                HandlerCall::Closed
+            ],
+            "a request whose answer arrived ahead of the CONNECTION_CLOSE is answered, as failing it with the connection reports an executed write as failed or sends a read again, and the address token of the server is kept for the next connection"
         );
     }
 
@@ -6022,19 +6350,8 @@ mod tests {
 
     #[test]
     fn a_client_with_a_pre_handshake_idle_timeout_follows_the_quiche_client_network_timeouts() {
-        let mut config = Config::new().unwrap();
-        config.set_omit_client_initial_scid(true);
-        config.set_max_idle_timeout_before_handshake(5000);
-        config.set_tls_config(TlsConfig::new_client_config(vec![b"h3".to_vec()], false).unwrap());
-        let mut client = Connection::new_client(
-            &ConnectionId::default(),
-            "127.0.0.1:50000".parse().unwrap(),
-            "127.0.0.1:443".parse().unwrap(),
-            Some("example.com"),
-            &config,
-        )
-        .unwrap();
-        let activity = client.idle_activity_time.unwrap();
+        let mut client = create_client_with_network_timeouts(HANDSHAKE_TIMEOUT_MILLISECONDS);
+        let activity = client.idle_activity_time;
         let before = (
             client.timers.get(Timer::Idle),
             client.timers.get(Timer::Handshake).is_some(),
@@ -6058,6 +6375,394 @@ mod tests {
                 (Some(activity + time::Duration::from_secs(19)), None),
                 Some(activity + time::Duration::from_secs(29)),
             )
+        );
+    }
+
+    fn create_client_with_network_timeouts(handshake_timeout: u64) -> Connection {
+        let mut config = Config::new().unwrap();
+        config.set_omit_client_initial_scid(true);
+        config.set_max_handshake_timeout(handshake_timeout);
+        config.set_max_idle_timeout_before_handshake(PRE_HANDSHAKE_IDLE_TIMEOUT_MILLISECONDS);
+        config.set_tls_config(TlsConfig::new_client_config(vec![b"h3".to_vec()], false).unwrap());
+        Connection::new_client(
+            &ConnectionId::default(),
+            "127.0.0.1:50000".parse().unwrap(),
+            "127.0.0.1:443".parse().unwrap(),
+            Some("example.com"),
+            &config,
+        )
+        .unwrap()
+    }
+
+    fn build_received_packet_info() -> PacketInfo {
+        PacketInfo {
+            src: "127.0.0.1:443".parse().unwrap(),
+            dst: "127.0.0.1:50000".parse().unwrap(),
+            time: time::Instant::now(),
+            ecn_codepoint: EcnCodepoint::NotEct,
+        }
+    }
+
+    fn build_undecryptable_packet(pkt_type: PacketType, payload_length: usize) -> Vec<u8> {
+        let hdr = PacketHeader {
+            pkt_type,
+            version: crate::QUIC_VERSION_V1,
+            dcid: ConnectionId::default(),
+            scid: ConnectionId::default(),
+            pkt_num: 0,
+            pkt_num_len: 1,
+            token: None,
+            key_phase: false,
+        };
+        let mut packet = vec![0; 1500];
+        let mut length = hdr.to_bytes(&mut packet).unwrap();
+        if pkt_type == PacketType::Handshake {
+            let mut length_field = &mut packet[length..];
+            length += length_field
+                .write_varint_with_len(payload_length as u64, crate::LENGTH_FIELD_LEN)
+                .unwrap();
+        }
+        packet.truncate(length + payload_length);
+        packet
+    }
+
+    fn seal_server_initial_packet(client: &Connection, frames: &[Frame]) -> Vec<u8> {
+        let dcid_seq = client.paths.get(0).unwrap().dcid_seq.unwrap();
+        let original_dcid = client.cids.get_dcid(dcid_seq).unwrap().cid;
+        let hdr = PacketHeader {
+            pkt_type: PacketType::Initial,
+            version: client.version,
+            dcid: ConnectionId::default(),
+            scid: original_dcid,
+            pkt_num: 0,
+            pkt_num_len: 1,
+            token: None,
+            key_phase: false,
+        };
+        let mut secret = [0; 32];
+        key::derive_server_initial_secret(
+            &key::derive_initial_secret(&original_dcid, hdr.version),
+            &mut secret,
+        )
+        .unwrap();
+        let seal = Seal::new_with_secret(Algorithm::Aes128Gcm, secret.to_vec()).unwrap();
+        let mut datagram = vec![0; 1500];
+        let header_length = hdr.to_bytes(&mut datagram).unwrap();
+        let pkt_num_offset = header_length + crate::LENGTH_FIELD_LEN;
+        let payload_offset = pkt_num_offset + hdr.pkt_num_len;
+        let mut payload_length = 0;
+        for frame in frames {
+            payload_length += frame
+                .to_bytes(&mut datagram[payload_offset + payload_length..])
+                .unwrap();
+        }
+        let mut length_field = &mut datagram[header_length..];
+        length_field
+            .write_varint_with_len(
+                (hdr.pkt_num_len + payload_length + seal.algor().tag_len()) as u64,
+                crate::LENGTH_FIELD_LEN,
+            )
+            .unwrap();
+        packet::encode_packet_num(
+            hdr.pkt_num,
+            hdr.pkt_num_len,
+            &mut datagram[pkt_num_offset..],
+        )
+        .unwrap();
+        let length = packet::encrypt_packet(
+            &mut datagram,
+            None,
+            hdr.pkt_num,
+            hdr.pkt_num_len,
+            payload_length,
+            payload_offset,
+            None,
+            &seal,
+        )
+        .unwrap();
+        datagram.truncate(length);
+        datagram
+    }
+
+    fn send_first_frame(client: &mut Connection) -> Option<Frame> {
+        let mut datagram = [0; 1500];
+        let (written, _) = client.send(&mut datagram).ok()?;
+        let (_, frames) = open_initial_packet(&mut datagram[..written]);
+        frames.into_iter().next()
+    }
+
+    fn describe_local_error(client: &Connection) -> Option<(bool, u64, Vec<u8>)> {
+        client
+            .local_error()
+            .map(|error| (error.is_app, error.error_code, error.reason.clone()))
+    }
+
+    #[test]
+    fn a_handshake_timeout_sends_the_quiche_close_listing_the_undecryptable_packets_in_arrival_order()
+     {
+        let mut client = create_client();
+        let first = build_undecryptable_packet(PacketType::Handshake, 30);
+        let second = build_undecryptable_packet(PacketType::OneRTT, 50);
+        let third = build_undecryptable_packet(PacketType::Handshake, 70);
+        let reason = format!(
+            "67:Handshake timeout expired after 10s. Timeout:10s num_undecryptable_packets: 3 {{[ENCRYPTION_HANDSHAKE, {}][ENCRYPTION_FORWARD_SECURE, {}][ENCRYPTION_HANDSHAKE, {}]}}",
+            first.len(),
+            second.len(),
+            third.len()
+        )
+        .into_bytes();
+
+        send_client_hello(&mut client);
+        for mut datagram in [[first.clone(), second.clone()].concat(), third.clone()] {
+            client
+                .recv(&mut datagram, &build_received_packet_info())
+                .unwrap();
+        }
+        client.on_timeout(client.timers.get(Timer::Handshake).unwrap());
+
+        assert_eq!(
+            (
+                client.is_handshake_timeout(),
+                client.is_idle_timeout(),
+                describe_local_error(&client),
+                send_first_frame(&mut client),
+            ),
+            (
+                true,
+                false,
+                Some((false, 0, reason.clone())),
+                Some(Frame::ConnectionClose {
+                    error_code: 0,
+                    frame_type: 0,
+                    reason,
+                }),
+            ),
+            "QuicConnection::OnHandshakeTimeout closes with QUIC_HANDSHAKE_TIMEOUT, NO_ERROR on the wire, and sends the CONNECTION_CLOSE, its details naming the time since the connection was created, the handshake timeout and, for an IETF client, UndecryptablePacketsInfo listing each queued packet in arrival order with its encryption level and full length"
+        );
+    }
+
+    #[test]
+    fn undecryptable_packets_of_every_level_stop_at_the_quiche_limit_of_ten() {
+        let mut client = create_client();
+        let handshake = build_undecryptable_packet(PacketType::Handshake, 20);
+        let one_rtt = build_undecryptable_packet(PacketType::OneRTT, 20);
+
+        for index in 0..=UNDECRYPTABLE_PACKET_LIMIT {
+            let mut datagram = if index % 2 == 0 {
+                handshake.clone()
+            } else {
+                one_rtt.clone()
+            };
+            client
+                .recv(&mut datagram, &build_received_packet_info())
+                .unwrap();
+        }
+
+        assert_eq!(
+            client.undecryptable_packets.describe(),
+            format!(
+                "num_undecryptable_packets: {UNDECRYPTABLE_PACKET_LIMIT} {{{}}}",
+                format!(
+                    "[ENCRYPTION_HANDSHAKE, {}][ENCRYPTION_FORWARD_SECURE, {}]",
+                    handshake.len(),
+                    one_rtt.len()
+                )
+                .repeat(UNDECRYPTABLE_PACKET_LIMIT / 2)
+            ),
+            "QuicConnection::ShouldEnqueueUnDecryptablePacket stops queueing once the one undecryptable_packets_ queue of every encryption level holds max_undecryptable_packets_, kDefaultMaxUndecryptablePackets"
+        );
+    }
+
+    #[test]
+    fn an_idle_timeout_before_the_config_is_negotiated_sends_the_quiche_close() {
+        let mut client = create_client_with_network_timeouts(HANDSHAKE_TIMEOUT_MILLISECONDS);
+        let reason =
+            b"25:No recent network activity after 4s. Timeout:4s num_undecryptable_packets: 0 {}"
+                .to_vec();
+
+        client.on_timeout(client.timers.get(Timer::Idle).unwrap());
+
+        assert_eq!(
+            (
+                client.is_handshake_timeout(),
+                client.is_idle_timeout(),
+                describe_local_error(&client),
+                send_first_frame(&mut client),
+                client.is_closed(),
+            ),
+            (
+                false,
+                true,
+                Some((false, 0, reason.clone())),
+                Some(Frame::ConnectionClose {
+                    error_code: 0,
+                    frame_type: 0,
+                    reason,
+                }),
+                true,
+            ),
+            "QuicConnection::OnIdleNetworkDetected closes with QUIC_NETWORK_IDLE_TIMEOUT, NO_ERROR on the wire, under idle_timeout_connection_close_behavior_, which stays SEND_CONNECTION_CLOSE_PACKET until SetFromConfig sees a negotiated config; its details name the time since the last network activity, the client idle timeout one second under the configured one and, before the handshake completed, UndecryptablePacketsInfo"
+        );
+    }
+
+    #[test]
+    fn an_idle_timeout_after_the_config_is_negotiated_sends_the_close_only_for_a_probe_timeout_or_a_request()
+     {
+        let mut outcomes = Vec::new();
+        let cases = [(false, false), (true, false), (false, true), (true, true)];
+        for (is_probing, is_requesting) in cases {
+            let mut client = create_client_with_network_timeouts(HANDSHAKE_TIMEOUT_MILLISECONDS);
+            if is_probing {
+                send_client_hello(&mut client);
+            }
+            if is_requesting {
+                client
+                    .streams
+                    .on_max_streams_frame_received(1, true)
+                    .unwrap();
+                let stream_id = client.stream_bidi_new(0, false).unwrap();
+                client.streams.get_mut(stream_id).unwrap().creation_time =
+                    client.idle_activity_time;
+            }
+            client.update_network_timeouts();
+            client.timeout();
+
+            client.on_timeout(client.timers.get(Timer::Idle).unwrap());
+
+            outcomes.push((
+                client.is_closed(),
+                describe_local_error(&client).map(|(_, _, reason)| reason),
+                send_first_frame(&mut client).and_then(|frame| match frame {
+                    Frame::ConnectionClose { error_code, .. } => Some(error_code),
+                    _ => None,
+                }),
+            ));
+        }
+        let reason =
+            "25:No recent network activity after 29s. Timeout:29s num_undecryptable_packets: 0 {}";
+        let streams = "num_active_streams: 1, num_pending_streams: 0, num_outgoing_draining_streams: 0 {0:29s;0,0,0,0;0,0}";
+        let unlisted = Some(reason.as_bytes().to_vec());
+        let listed = Some(format!("{reason}, {streams}").into_bytes());
+
+        assert_eq!(
+            outcomes,
+            [
+                (true, unlisted.clone(), None),
+                (false, unlisted.clone(), Some(0)),
+                (false, listed, Some(0)),
+                (false, unlisted, Some(0)),
+            ],
+            "SetFromConfig makes a client's idle_timeout_connection_close_behavior_ SILENT_CLOSE once the config is negotiated, without the kNSLC option Chrome never sends, and OnIdleNetworkDetected still sends the CONNECTION_CLOSE while GetConsecutivePtoCount is above zero or ShouldKeepConnectionAlive finds an active stream, appending GetStreamsInfoForLogging after a comma only when no PTO is outstanding"
+        );
+    }
+
+    #[test]
+    fn a_stream_reset_before_its_data_left_sends_no_stream_frame() {
+        let mut client = create_client();
+        let peer_params = TransportParams {
+            initial_max_data: STREAM_DATA_LIMIT,
+            initial_max_stream_data_bidi_remote: STREAM_DATA_LIMIT,
+            initial_max_streams_bidi: 1,
+            ..TransportParams::default()
+        };
+        client
+            .streams
+            .update_peer_stream_transport_params(stream::StreamTransportParams::from(&peer_params));
+        let stream_id = client.stream_bidi_new(0, false).unwrap();
+        client
+            .stream_write(stream_id, Bytes::from_static(b"request"), true)
+            .unwrap();
+        client
+            .stream_shutdown(stream_id, Shutdown::Write, 0)
+            .unwrap();
+        let mut payload = [0; STREAM_DATA_LIMIT as usize];
+        let mut status = FrameWriteStatus::default();
+
+        client
+            .try_write_stream_frames(&mut payload, &mut status, PacketType::OneRTT, 0)
+            .unwrap();
+
+        assert!(
+            status.frames.is_empty(),
+            "QuicStream::ResetWithError closes the write side through MaybeSendRstStream, so data buffered before the RESET_STREAM never leaves in a STREAM frame; got {:?}",
+            status.frames
+        );
+    }
+
+    #[test]
+    fn a_network_timeout_reports_whichever_of_the_handshake_and_idle_deadlines_came_first() {
+        let outcomes: Vec<_> = [3_000, 4_000, 5_000]
+            .into_iter()
+            .map(|handshake_timeout| {
+                let mut client = create_client_with_network_timeouts(handshake_timeout);
+                client.on_timeout(client.creation_time + time::Duration::from_secs(20));
+                (
+                    client.is_handshake_timeout(),
+                    client.is_idle_timeout(),
+                    describe_local_error(&client).map(|(_, _, reason)| reason),
+                )
+            })
+            .collect();
+        let idle_reason =
+            b"25:No recent network activity after 20s. Timeout:4s num_undecryptable_packets: 0 {}"
+                .to_vec();
+
+        assert_eq!(
+            outcomes,
+            [
+                (
+                    true,
+                    false,
+                    Some(
+                        b"67:Handshake timeout expired after 20s. Timeout:3s num_undecryptable_packets: 0 {}"
+                            .to_vec()
+                    )
+                ),
+                (false, true, Some(idle_reason.clone())),
+                (false, true, Some(idle_reason)),
+            ],
+            "QuicIdleNetworkDetector::OnAlarm reports a handshake timeout only when the last network activity plus the idle timeout lies after the start time plus the handshake timeout, and an idle timeout on a tie"
+        );
+    }
+
+    #[test]
+    fn frames_after_a_connection_close_in_the_same_packet_are_not_processed() {
+        let mut client = create_client();
+        send_client_hello(&mut client);
+        let mut datagram = seal_server_initial_packet(
+            &client,
+            &[
+                Frame::ConnectionClose {
+                    error_code: PEER_TRANSPORT_ERROR_CODE,
+                    frame_type: 0,
+                    reason: PEER_CLOSE_REASON.to_vec(),
+                },
+                Frame::ConnectionClose {
+                    error_code: LATER_TRANSPORT_ERROR_CODE,
+                    frame_type: 0,
+                    reason: LATER_CLOSE_REASON.to_vec(),
+                },
+                Frame::HandshakeDone,
+            ],
+        );
+        let length = datagram.len();
+
+        let received = client.recv(&mut datagram, &build_received_packet_info());
+
+        assert_eq!(
+            (
+                received.ok(),
+                client.is_closed(),
+                client
+                    .peer_error()
+                    .map(|error| (error.error_code, error.reason.clone())),
+            ),
+            (
+                Some(length),
+                true,
+                Some((PEER_TRANSPORT_ERROR_CODE, PEER_CLOSE_REASON.to_vec())),
+            ),
+            "QuicConnection::OnConnectionCloseFrame returns connected_, false after TearDownLocalConnectionState, so QuicFramer::ProcessIetfFrameData stops at the CONNECTION_CLOSE without parsing the frames after it, a second close and a HANDSHAKE_DONE an Initial packet may not carry, and OnPacketComplete leaves the packet alone"
         );
     }
 }

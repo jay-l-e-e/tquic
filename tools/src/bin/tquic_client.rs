@@ -259,29 +259,11 @@ pub struct ClientOpt {
     /// Initial RTT in milliseconds.
     #[clap(
         long,
-        default_value = "333",
+        default_value = "100",
         value_name = "TIME",
         help_heading = "Protocol"
     )]
     pub initial_rtt: u64,
-
-    /// Linear factor for calculating the probe timeout.
-    #[clap(
-        long,
-        default_value = "10",
-        value_name = "NUM",
-        help_heading = "Protocol"
-    )]
-    pub pto_linear_factor: u64,
-
-    /// Upper limit of probe timeout in microseconds.
-    #[clap(
-        long,
-        default_value = "10000",
-        value_name = "TIME",
-        help_heading = "Protocol"
-    )]
-    pub max_pto: u64,
 
     /// Length of connection id in bytes.
     #[clap(
@@ -544,8 +526,6 @@ impl Worker {
         config.set_max_handshake_timeout(option.handshake_timeout);
         config.set_max_idle_timeout(option.idle_timeout);
         config.set_initial_rtt(option.initial_rtt);
-        config.set_pto_linear_factor(option.pto_linear_factor);
-        config.set_max_pto(option.max_pto);
         config.set_max_concurrent_conns(option.max_concurrent_conns);
         config.set_initial_max_streams_bidi(option.max_concurrent_requests);
         config.set_cid_len(option.cid_len);
@@ -1324,11 +1304,11 @@ impl RequestSender {
                     self.request_done += 1;
                     self.concurrent_requests -= 1;
                     worker_ctx.request_done += 1;
-                    worker_ctx.concurrent_conns -= 1;
                     self.streams.remove(&stream_id);
 
                     match conn.close(true, 0x00, b"stream reset") {
-                        Ok(_) | Err(Error::Done) => (),
+                        Ok(_) => worker_ctx.concurrent_conns -= 1,
+                        Err(Error::Done) => (),
                         Err(e) => panic!("error closing conn: {:?}", e),
                     }
                     return;

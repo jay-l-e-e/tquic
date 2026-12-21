@@ -103,9 +103,10 @@ pub enum Http3Event {
     /// Note that the stream's write side may still be open.
     Finished,
 
-    /// RESET_STREAM was received from the peer.
+    /// RESET_STREAM was received from the peer, or the stream was reset because
+    /// its field section exceeded the local SETTINGS_MAX_FIELD_SECTION_SIZE.
     ///
-    /// The error code received from the peer is provided as a associated data.
+    /// The error code of the reset is provided as a associated data.
     Reset(u64),
 
     /// GOAWAY was received from the peer.
@@ -211,7 +212,8 @@ pub trait Http3Handler {
     /// Called when the stream is finished.
     fn on_stream_finished(&self, stream_id: u64);
 
-    /// Called when the stream receives a RESET_STREAM frame from the peer.
+    /// Called when the stream receives a RESET_STREAM frame from the peer, or is
+    /// reset because its field section exceeded the local SETTINGS_MAX_FIELD_SECTION_SIZE.
     fn on_stream_reset(&self, stream_id: u64, error_code: u64);
 
     /// Called when the stream priority is updated.

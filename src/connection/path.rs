@@ -579,7 +579,7 @@ impl PathMap {
     /// Return the maximum PTO among all paths.
     pub fn max_pto(&self) -> Option<Duration> {
         self.iter()
-            .map(|(_, path)| path.recovery.rtt.pto_base())
+            .map(|(_, path)| path.recovery.probe_timeout_interval(SpaceId::Data))
             .max()
     }
 

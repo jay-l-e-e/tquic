@@ -229,7 +229,6 @@ impl Endpoint {
 
         let cid_len = self.cid_gen.cid_len();
         let (hdr, _) = PacketHeader::from_bytes(buf, cid_len)?;
-        let (local, remote) = (info.dst, info.src);
 
         // Try to delivery the datagram to the target connection.
         if let (Some(c), reset) = self.routes.find(&hdr.dcid, buf, info)
@@ -250,10 +249,6 @@ impl Endpoint {
 
             conn.recv(buf, info).map(|_| ())?;
             return Ok(());
-        }
-
-        if self.config.stateless_reset {
-            self.send_stateless_reset(buf.len(), &hdr.dcid, local, remote)?;
         }
 
         Ok(())
@@ -301,7 +296,7 @@ impl Endpoint {
             "{} send version negotiation: remote {:?} local {:?}",
             self.trace_id, remote, local
         );
-        self.packets.add_packet(pkt_out, pkt_info);
+        self.packets.add_packet(pkt_out, pkt_info, None);
         Ok(())
     }
 
@@ -341,67 +336,26 @@ impl Endpoint {
             "{} send retry: remote {:?} local {:?}",
             self.trace_id, remote, local
         );
-        self.packets.add_packet(pkt_out, pkt_info);
-        Ok(())
-    }
-
-    /// Write an Stateless Reset packet which will be sent later.
-    /// TODO: rate limit based on address
-    fn send_stateless_reset(
-        &mut self,
-        pkt_in_len: usize,
-        dcid: &ConnectionId,
-        local: SocketAddr,
-        remote: SocketAddr,
-    ) -> Result<()> {
-        // Endpoints MUST discard packets that are too small to be valid QUIC packets.
-        // The smallest possible valid 1rtt packet is: 1 byte of header + cid_len +
-        // 1 byte of packet number + 1 byte of payload + 16 bytes of AEAD overhead.
-        if pkt_in_len < self.cid_gen.cid_len() + 19 {
-            return Ok(());
-        }
-
-        // Generate a stateless reset that is as short as possible, but long enough
-        // to be difficult to distinguish from one rtt packets.
-        let pkt_out_len = pkt_in_len - 1;
-        if pkt_out_len < crate::MIN_RESET_PACKET_LEN {
-            return Ok(());
-        }
-        let pkt_out_len = cmp::min(pkt_out_len, crate::MAX_RESET_PACKET_LEN);
-
-        // Generate stateless reset token based on the dcid.
-        let key = &self.config.reset_token_key;
-        let reset_token = ResetToken::generate(key, dcid);
-
-        // Write a Stateless Reset packet.
-        let mut pkt_out = self.packets.get_buffer();
-        let len = packet::stateless_reset(pkt_out_len, &reset_token, &mut pkt_out[..])?;
-        pkt_out.truncate(len);
-
-        let pkt_info = PacketInfo {
-            src: local,
-            dst: remote,
-            time: Instant::now(),
-            ecn_codepoint: EcnCodepoint::NotEct,
-        };
-
-        trace!(
-            "{} send Stateless Reset {:?} token={:?} dcid_pkt_in={:?}",
-            self.trace_id, pkt_info, reset_token, dcid,
-        );
-        self.packets.add_packet(pkt_out, pkt_info);
+        self.packets.add_packet(pkt_out, pkt_info, None);
         Ok(())
     }
 
     /// Return the amount of time until the next timeout event.
     pub fn timeout(&self) -> Option<Duration> {
-        // There are still events pending
-        let queues = self.queues.borrow();
-        if !self.packets.is_empty() || !queues.is_empty() {
+        if !self.queues.borrow().is_empty() {
             return Some(crate::TIMER_GRANULARITY);
         }
 
-        self.timers.time_remaining(Instant::now())
+        let now = Instant::now();
+        let retry = (!self.packets.is_empty())
+            .then(|| self.sender.retry_time())
+            .flatten()
+            .map(|time| time.saturating_duration_since(now));
+
+        [self.timers.time_remaining(now), retry]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// Process timeout events on the endpoint.
@@ -482,9 +436,6 @@ impl Endpoint {
             Some(v) => v,
             None => return true,
         };
-        if conn.is_closed() {
-            return false;
-        }
 
         // Try to process endpoint-facing events on the connection.
         while let Some(event) = conn.poll() {
@@ -513,17 +464,14 @@ impl Endpoint {
                     conn.stream_destroy(stream_id);
                 }
             }
-            if conn.is_closed() {
-                return false;
-            }
         }
         for stream_id in conn.stream_readable_iter() {
             if conn.stream_check_readable(stream_id) {
                 self.handler.on_stream_readable(conn, stream_id);
-                if conn.is_closed() {
-                    return false;
-                }
             }
+        }
+        if conn.is_closed() {
+            return false;
         }
         for stream_id in conn.stream_writable_iter() {
             if conn.stream_check_writable(stream_id) {
@@ -631,7 +579,7 @@ impl Endpoint {
             // Iterate over connections that have packets to send.
             while let Some(idx) = self.conn_sendable_next() {
                 if let Some(conn) = self.conns.get_mut(idx) {
-                    if conn.is_draining() || conn.is_closed() {
+                    if conn.is_closed() {
                         conn.mark_sendable(false);
                         continue;
                     }
@@ -640,7 +588,7 @@ impl Endpoint {
                     match conn.send(&mut buf) {
                         Ok((len, info)) => {
                             buf.truncate(len);
-                            self.packets.add_packet(buf, info);
+                            self.packets.add_packet(buf, info, Some(idx));
                             sent.insert(idx);
                         }
                         Err(Error::Done) => {
@@ -661,16 +609,7 @@ impl Endpoint {
                 }
 
                 if self.packets.has_full_batch() {
-                    let batch = self.packets.next_batch();
-                    let done = match self.sender.on_packets_send(batch) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            error!("{} send packet err: {:?}", self.trace_id, e);
-                            return Err(e);
-                        }
-                    };
-                    self.packets.drain_front(done);
-                    total += done;
+                    total += self.send_batch().unwrap_or_default();
                 };
             }
         }
@@ -687,24 +626,35 @@ impl Endpoint {
         }
 
         // Try to send the remaining packets
-        let mut batch = self.packets.next_batch();
-        while !batch.is_empty() {
-            trace!(
-                "{} try to send remaining packets in packet queue",
-                self.trace_id,
-            );
-
-            let done = self.sender.on_packets_send(batch)?;
-            if done == 0 {
-                break;
-            }
+        while !self.packets.is_empty()
+            && let Some(done) = self.send_batch()
+        {
             total += done;
-            self.packets.drain_front(done);
-            batch = self.packets.next_batch();
         }
 
         trace!("{} send total {} packets out", self.trace_id, total);
         Ok(())
+    }
+
+    fn send_batch(&mut self) -> Option<usize> {
+        match self.sender.on_packets_send(self.packets.next_batch()) {
+            Ok(0) | Err(Error::Done) => None,
+            Ok(done) => {
+                self.packets.drain_front(done);
+                Some(done)
+            }
+            Err(e) => {
+                error!("{} send packet err: {:?}", self.trace_id, e);
+                if let Some(conn) = self
+                    .packets
+                    .discard_failed_packets()
+                    .and_then(|idx| self.conns.get_mut(idx))
+                {
+                    conn.close_on_write_error(&e);
+                }
+                Some(0)
+            }
+        }
     }
 
     /// Gracefully or forcibly shutdown the endpoint.
@@ -843,8 +793,6 @@ impl ConnectionRoutes {
             self.addr_table.get(&addr)
         };
 
-        // A Stateless Reset looks like a short header packet. Check its token even when the
-        // datagram was routed by its addresses, which a zero-length connection ID always is.
         if buf.len() > crate::RESET_TOKEN_LEN && buf[0] & 0x80 == 0 {
             // The endpoint identifies a received datagram as a Stateless Reset
             // by comparing the last 16 bytes of the datagram with all stateless
@@ -970,6 +918,8 @@ struct PacketQueue {
     /// Outgoing packets generated by the endpoint.
     packets: VecDeque<(Vec<u8>, PacketInfo)>,
 
+    connection_indexes: VecDeque<Option<u64>>,
+
     /// The batch size of outgoing packets.
     batch_size: usize,
 
@@ -981,6 +931,7 @@ impl PacketQueue {
     fn new(batch_size: usize) -> Self {
         Self {
             packets: VecDeque::new(),
+            connection_indexes: VecDeque::new(),
             batch_size,
             buffers: VecDeque::new(),
         }
@@ -992,8 +943,9 @@ impl PacketQueue {
     }
 
     /// Add a packet to queue for sending in batches.
-    fn add_packet(&mut self, pkt: Vec<u8>, info: PacketInfo) {
+    fn add_packet(&mut self, pkt: Vec<u8>, info: PacketInfo, connection_index: Option<u64>) {
         self.packets.push_back((pkt, info));
+        self.connection_indexes.push_back(connection_index);
     }
 
     /// Return the next batch packets to send.
@@ -1012,10 +964,29 @@ impl PacketQueue {
     /// Remove the sent packets and put the used buffers to the buffer pool.
     fn drain_front(&mut self, n: usize) {
         let len = cmp::min(n, self.packets.len());
+        self.connection_indexes.drain(..len);
         for mut p in self.packets.drain(..len) {
             p.0.resize(MAX_BUFFER_SIZE, 0);
             self.buffers.push_back(p.0);
         }
+    }
+
+    fn discard_failed_packets(&mut self) -> Option<u64> {
+        let failed_index = self.connection_indexes.front().copied().flatten();
+        let packets = std::mem::take(&mut self.packets);
+        let connection_indexes = std::mem::take(&mut self.connection_indexes);
+
+        for (position, ((pkt, info), connection_index)) in
+            packets.into_iter().zip(connection_indexes).enumerate()
+        {
+            if position == 0 || (failed_index.is_some() && connection_index == failed_index) {
+                self.put_buffer(pkt);
+            } else {
+                self.add_packet(pkt, info, connection_index);
+            }
+        }
+
+        failed_index
     }
 
     /// Get a packet buffer from the buffer pool.
@@ -1035,9 +1006,354 @@ impl PacketQueue {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
     use crate::Config;
+    use crate::error::ConnectionError;
     use crate::tls::TlsConfig;
+
+    const UNREACHABLE_ERROR: &str = "Network is unreachable (os error 101)";
+    const WRITE_ERROR_REASON: &[u8] =
+        br#"Write failed with error: IoError("Network is unreachable (os error 101)")"#;
+    const WINDOWS_MESSAGE_TOO_BIG_CLOSE_REASON: &[u8] =
+        b"27:Write failed with error: -142 (Unknown error)";
+    const LOCAL_CLOSE_REASON: &[u8] = b"70:net error";
+    const SHORT_HEADER_FIRST_BYTE: u8 = 0x40;
+    const RECEIVED_DATAGRAM_LENGTH: usize = 64;
+    const STATELESS_RESET_TOKEN: ResetToken = ResetToken([0x5a; crate::RESET_TOKEN_LEN]);
+
+    type ClosedConnections = Rc<RefCell<Vec<(Option<u64>, Option<ConnectionError>)>>>;
+
+    #[derive(Default)]
+    struct ScriptedSender {
+        unreachable: Option<SocketAddr>,
+        is_blocked: bool,
+        retry_time: Cell<Option<Instant>>,
+        refusals: RefCell<VecDeque<Result<usize>>>,
+        offered: RefCell<Vec<Vec<u8>>>,
+        attempts: RefCell<Vec<SocketAddr>>,
+        sent: RefCell<Vec<(Vec<u8>, SocketAddr)>>,
+    }
+
+    impl PacketSendHandler for ScriptedSender {
+        fn on_packets_send(&self, packets: &[(Vec<u8>, PacketInfo)]) -> Result<usize> {
+            self.offered.borrow_mut().push(packets[0].0.clone());
+
+            if self.is_blocked {
+                return Ok(0);
+            }
+
+            if let Some(refusal) = self.refusals.borrow_mut().pop_front() {
+                return refusal;
+            }
+
+            for (count, (packet, info)) in packets.iter().enumerate() {
+                self.attempts.borrow_mut().push(info.dst);
+
+                if Some(info.dst) == self.unreachable {
+                    if count > 0 {
+                        return Ok(count);
+                    }
+
+                    return Err(Error::IoError(UNREACHABLE_ERROR.to_string()));
+                }
+
+                self.sent.borrow_mut().push((packet.clone(), info.dst));
+            }
+
+            Ok(packets.len())
+        }
+
+        fn retry_time(&self) -> Option<Instant> {
+            self.retry_time.get()
+        }
+    }
+
+    struct ClosingRecorder {
+        closed: ClosedConnections,
+    }
+
+    impl TransportHandler for ClosingRecorder {
+        fn on_conn_created(&mut self, _: &mut Connection) {}
+
+        fn on_conn_established(&mut self, _: &mut Connection) {}
+
+        fn on_conn_closed(&mut self, conn: &mut Connection) {
+            self.closed
+                .borrow_mut()
+                .push((conn.index(), conn.local_error().cloned()));
+        }
+
+        fn on_stream_created(&mut self, _: &mut Connection, _: u64) {}
+
+        fn on_stream_readable(&mut self, _: &mut Connection, _: u64) {}
+
+        fn on_stream_writable(&mut self, _: &mut Connection, _: u64) {}
+
+        fn on_stream_closed(&mut self, _: &mut Connection, _: u64) {}
+
+        fn on_new_token(&mut self, _: &mut Connection, _: Vec<u8>) {}
+    }
+
+    fn build_endpoint(sender: Rc<ScriptedSender>) -> (Endpoint, ClosedConnections) {
+        let mut config = Config::new().unwrap();
+        let closed = ClosedConnections::default();
+
+        config.set_send_batch_size(1);
+        config.set_tls_config(TlsConfig::new_client_config(vec![b"h3".to_vec()], false).unwrap());
+
+        let handler = ClosingRecorder {
+            closed: closed.clone(),
+        };
+
+        (
+            Endpoint::new(Box::new(config), Box::new(handler), sender),
+            closed,
+        )
+    }
+
+    fn build_packet_info(destination: SocketAddr) -> PacketInfo {
+        PacketInfo {
+            src: "127.0.0.1:50000".parse().unwrap(),
+            dst: destination,
+            time: Instant::now(),
+            ecn_codepoint: EcnCodepoint::NotEct,
+        }
+    }
+
+    fn build_received_packet_info(source: SocketAddr) -> PacketInfo {
+        PacketInfo {
+            src: source,
+            dst: "127.0.0.1:50000".parse().unwrap(),
+            time: Instant::now(),
+            ecn_codepoint: EcnCodepoint::NotEct,
+        }
+    }
+
+    #[test]
+    fn a_write_error_closes_the_connection_of_its_datagram_silently_and_the_others_keep_sending() {
+        let local: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let unreachable: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let reachable: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let sender = Rc::new(ScriptedSender {
+            unreachable: Some(unreachable),
+            ..Default::default()
+        });
+        let (mut endpoint, closed) = build_endpoint(sender.clone());
+        let failed = endpoint
+            .connect(local, unreachable, None, None, None, None)
+            .unwrap();
+        let delivered = endpoint
+            .connect(local, reachable, None, None, None, None)
+            .unwrap();
+
+        endpoint.process_connections().unwrap();
+
+        let error = endpoint
+            .conn_get_mut(failed)
+            .and_then(|conn| conn.local_error().cloned());
+        let is_delivered_open = endpoint
+            .conn_get_mut(delivered)
+            .is_some_and(|conn| !conn.is_closed());
+
+        endpoint.process_connections().unwrap();
+
+        let expected = ConnectionError {
+            is_app: false,
+            error_code: Error::InternalError.to_wire(),
+            frame: None,
+            reason: WRITE_ERROR_REASON.to_vec(),
+        };
+        let unreachable_attempts = sender
+            .attempts
+            .borrow()
+            .iter()
+            .filter(|destination| **destination == unreachable)
+            .count();
+        let has_sent_to_reachable = sender
+            .sent
+            .borrow()
+            .iter()
+            .any(|(_, destination)| *destination == reachable);
+
+        assert_eq!(
+            (
+                error,
+                unreachable_attempts,
+                is_delivered_open,
+                has_sent_to_reachable,
+                closed.borrow().clone(),
+                endpoint.conn_get_mut(failed).is_none(),
+            ),
+            (
+                Some(expected.clone()),
+                1,
+                true,
+                true,
+                vec![(Some(failed), Some(expected))],
+                true,
+            ),
+            "QuicConnection::OnWriteError closes the connection with QUIC_PACKET_WRITE_ERROR, INTERNAL_ERROR on the wire, and the reason \"Write failed with error: \" as a silent close: the datagram is not retried, no CONNECTION_CLOSE is written, the application hears of the close, and the other connections keep sending"
+        );
+    }
+
+    #[test]
+    fn a_message_too_big_write_error_replaces_the_datagram_with_one_connection_close_and_closes() {
+        let local: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let remote: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let sender = Rc::new(ScriptedSender {
+            refusals: RefCell::new(VecDeque::from([Err(Error::MessageTooBig)])),
+            ..Default::default()
+        });
+        let (mut endpoint, closed) = build_endpoint(sender.clone());
+        let index = endpoint
+            .connect(local, remote, None, None, None, None)
+            .unwrap();
+
+        endpoint.process_connections().unwrap();
+        endpoint.process_connections().unwrap();
+
+        let offered = sender.offered.borrow();
+        let sent = sender.sent.borrow();
+        let expected = ConnectionError {
+            is_app: false,
+            error_code: Error::InternalError.to_wire(),
+            frame: None,
+            reason: WINDOWS_MESSAGE_TOO_BIG_CLOSE_REASON.to_vec(),
+        };
+
+        assert_eq!(
+            (
+                offered.len(),
+                sent.iter()
+                    .map(|(packet, destination)| (packet.len(), *destination))
+                    .collect::<Vec<_>>(),
+                sent.first().map(|(packet, _)| packet) != offered.first(),
+                closed.borrow().clone(),
+                endpoint.conn_get_mut(index).is_none(),
+            ),
+            (
+                2,
+                vec![(crate::MIN_CLIENT_INITIAL_LEN, remote)],
+                true,
+                vec![(Some(index), Some(expected))],
+                true,
+            ),
+            "QuicConnection::OnWriteError answers the writer's ERR_MSG_TOO_BIG with CloseConnection(QUIC_PACKET_WRITE_ERROR, SEND_CONNECTION_CLOSE_PACKET): the failed datagram is dropped, one CONNECTION_CLOSE datagram goes out in its place, and the connection is torn down and reported to the application"
+        );
+    }
+
+    #[test]
+    fn a_send_that_makes_no_progress_keeps_the_datagram_queued_and_the_connection_open() {
+        let local: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let remote: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let sender = Rc::new(ScriptedSender {
+            refusals: RefCell::new(VecDeque::from([Ok(0), Err(Error::Done)])),
+            ..Default::default()
+        });
+        let (mut endpoint, closed) = build_endpoint(sender.clone());
+        let index = endpoint
+            .connect(local, remote, None, None, None, None)
+            .unwrap();
+
+        endpoint.process_connections().unwrap();
+        endpoint.process_connections().unwrap();
+
+        let offered = sender.offered.borrow();
+        let first_sent = sender
+            .sent
+            .borrow()
+            .first()
+            .map(|(packet, _)| packet.clone());
+
+        assert_eq!(
+            (
+                offered.len() >= 3 && offered[..3].iter().all(|packet| *packet == offered[0]),
+                first_sent.as_ref() == offered.first(),
+                endpoint
+                    .conn_get_mut(index)
+                    .is_some_and(|conn| !conn.is_closed()),
+                closed.borrow().is_empty(),
+            ),
+            (true, true, true, true),
+            "a socket that would block, or a sender that reports no datagram sent, holds the datagram for the next send as QuicChromiumPacketWriter does with ERR_IO_PENDING, and only an error closes the connection"
+        );
+    }
+
+    #[test]
+    fn a_held_datagram_waits_for_the_retry_time_of_its_sender_or_for_writability_without_ticking() {
+        let local: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let remote: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let sender = Rc::new(ScriptedSender {
+            is_blocked: true,
+            ..Default::default()
+        });
+        let (mut endpoint, _) = build_endpoint(sender.clone());
+
+        endpoint
+            .connect(local, remote, None, None, None, None)
+            .unwrap();
+        endpoint.process_connections().unwrap();
+
+        let timer_before = endpoint.timers.time_remaining(Instant::now());
+        let waiting_for_writability = endpoint.timeout();
+        let timer_after = endpoint.timers.time_remaining(Instant::now());
+
+        sender.retry_time.set(Some(Instant::now()));
+
+        assert_eq!(
+            (
+                endpoint.packets.is_empty(),
+                timer_after <= waiting_for_writability && waiting_for_writability <= timer_before,
+                endpoint.timeout()
+            ),
+            (false, true, Some(Duration::ZERO)),
+            "QuicChromiumPacketWriter holds a blocked datagram until the socket's write callback, which wakes the wait, and an ERR_NO_BUFFER_SPACE datagram until its retry timer, so the endpoint waits for the connection's own timer or the sender's retry time instead of a one-millisecond tick"
+        );
+    }
+
+    #[test]
+    fn a_write_error_discards_the_queued_datagrams_of_its_connection_and_keeps_the_others() {
+        let mut owned = PacketQueue::new(1);
+        let mut ownerless = PacketQueue::new(1);
+        let info = build_packet_info("127.0.0.1:443".parse().unwrap());
+
+        for (payload, owner) in [(0, Some(1)), (1, Some(2)), (2, Some(1)), (3, None)] {
+            owned.add_packet(vec![payload], info, owner);
+        }
+
+        for (payload, owner) in [(0, None), (1, Some(1)), (2, None)] {
+            ownerless.add_packet(vec![payload], info, owner);
+        }
+
+        let read_queue = |queue: &PacketQueue| {
+            queue
+                .packets
+                .iter()
+                .map(|(packet, _)| packet[0])
+                .zip(queue.connection_indexes.iter().copied())
+                .collect::<Vec<_>>()
+        };
+        let owned_failure = owned.discard_failed_packets();
+        let ownerless_failure = ownerless.discard_failed_packets();
+
+        assert_eq!(
+            (
+                owned_failure,
+                read_queue(&owned),
+                ownerless_failure,
+                read_queue(&ownerless)
+            ),
+            (
+                Some(1),
+                vec![(1, Some(2)), (3, None)],
+                None,
+                vec![(1, Some(1)), (2, None)]
+            ),
+            "a write error drops the failed datagram and every datagram its connection still has queued, as the closed connection sends nothing more, while a datagram no connection owns, such as a stateless reset, drops only itself"
+        );
+    }
 
     #[test]
     fn a_connection_removed_after_another_took_its_four_tuple_leaves_the_route_to_the_other() {
@@ -1069,7 +1385,115 @@ mod tests {
                 .find(&ConnectionId::default(), &mut datagram, &info)
                 .0,
             Some(&1),
-            "a connection whose zero-length connection ID routes by its 4-tuple removes the route only while it still owns it, so a draining connection that ends after its replacement took the same 4-tuple leaves the replacement reachable"
+            "a connection whose zero-length connection ID routes by its 4-tuple removes the route only while it still owns it, so a closed connection removed after its replacement took the same 4-tuple leaves the replacement reachable"
+        );
+    }
+
+    #[test]
+    fn a_local_close_ends_the_connection_once_its_connection_close_is_sent_without_a_draining_period()
+     {
+        let local: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let remote: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let sender = Rc::new(ScriptedSender::default());
+        let (mut endpoint, closed) = build_endpoint(sender.clone());
+        let index = endpoint
+            .connect(local, remote, None, None, None, None)
+            .unwrap();
+
+        endpoint.process_connections().unwrap();
+
+        let hello_count = sender.sent.borrow().len();
+
+        endpoint
+            .conn_get_mut(index)
+            .unwrap()
+            .close(false, 0, LOCAL_CLOSE_REASON)
+            .unwrap();
+        endpoint.process_connections().unwrap();
+
+        let timeout = endpoint.timeout();
+
+        endpoint.process_connections().unwrap();
+
+        assert_eq!(
+            (
+                sender.sent.borrow().len() - hello_count,
+                timeout,
+                closed
+                    .borrow()
+                    .iter()
+                    .map(|(closed_index, error)| {
+                        (
+                            *closed_index,
+                            error.as_ref().map(|error| error.reason.clone()),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+                endpoint.conn_get_mut(index).is_none(),
+            ),
+            (
+                1,
+                Some(crate::TIMER_GRANULARITY),
+                vec![(Some(index), Some(LOCAL_CLOSE_REASON.to_vec()))],
+                true,
+            ),
+            "QuicConnection::CloseConnection sends one CONNECTION_CLOSE and tears the connection down in TearDownLocalConnectionState without a draining period, so the application hears of the close on the next pass instead of three PTOs later"
+        );
+    }
+
+    #[test]
+    fn a_stateless_reset_ends_the_connection_at_once_without_a_draining_period() {
+        let local: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let remote: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let sender = Rc::new(ScriptedSender::default());
+        let (mut endpoint, closed) = build_endpoint(sender.clone());
+        let index = endpoint
+            .connect(local, remote, None, None, None, None)
+            .unwrap();
+        let mut datagram = [SHORT_HEADER_FIRST_BYTE; RECEIVED_DATAGRAM_LENGTH];
+
+        endpoint.process_connections().unwrap();
+
+        let offered_count = sender.offered.borrow().len();
+
+        datagram[RECEIVED_DATAGRAM_LENGTH - crate::RESET_TOKEN_LEN..]
+            .copy_from_slice(&STATELESS_RESET_TOKEN.0);
+        endpoint
+            .routes
+            .insert_with_token(STATELESS_RESET_TOKEN, index);
+        endpoint
+            .recv(&mut datagram, &build_received_packet_info(remote))
+            .unwrap();
+        endpoint.process_connections().unwrap();
+
+        assert_eq!(
+            (
+                closed.borrow().clone(),
+                endpoint.conn_get_mut(index).is_none(),
+                sender.offered.borrow().len() - offered_count,
+                endpoint.timeout(),
+            ),
+            (vec![(Some(index), None)], true, 0, None),
+            "QuicConnection::OnAuthenticatedIetfStatelessResetPacket tears the connection down at once with QUIC_PUBLIC_RESET from the peer: no draining period and nothing sent"
+        );
+    }
+
+    #[test]
+    fn a_datagram_no_connection_owns_is_dropped_without_a_stateless_reset() {
+        let remote: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let sender = Rc::new(ScriptedSender::default());
+        let (mut endpoint, _) = build_endpoint(sender.clone());
+        let mut datagram = [SHORT_HEADER_FIRST_BYTE; RECEIVED_DATAGRAM_LENGTH];
+
+        endpoint
+            .recv(&mut datagram, &build_received_packet_info(remote))
+            .unwrap();
+        endpoint.process_connections().unwrap();
+
+        assert_eq!(
+            (sender.offered.borrow().len(), endpoint.timeout()),
+            (0, None),
+            "a Chrome client sends no stateless reset: QuicConnection::OnUnauthenticatedPublicHeader drops a packet for a connection ID it does not own, and only a server's QuicTimeWaitListManager answers one with a reset"
         );
     }
 }

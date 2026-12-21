@@ -1,10 +1,11 @@
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
 
 use mio::net::UdpSocket;
 
 use crate::EcnCodepoint;
+
+const CHROMIUM_RECEIVE_BUFFER_SIZE: i32 = 1024 * 1024;
 
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 mod platform {
@@ -24,6 +25,9 @@ mod platform {
 
     const CONTROL_BUFFER_LENGTH: usize = 512;
 
+    pub(super) const NOT_IMPLEMENTED_ERRORS: [libc::c_int; 3] =
+        [libc::ENOSYS, libc::ENOTSUP, libc::ENOPROTOOPT];
+
     #[cfg(target_vendor = "apple")]
     const TOS_CONTROL_TYPE: libc::c_int = libc::IP_RECVTOS;
 
@@ -35,7 +39,7 @@ mod platform {
 
     pub(super) struct Receiver;
 
-    fn read_option(
+    pub(super) fn read_option(
         socket: &UdpSocket,
         level: libc::c_int,
         name: libc::c_int,
@@ -153,6 +157,47 @@ mod platform {
         Ok(Receiver)
     }
 
+    pub(super) fn update_receive_buffer_size(
+        socket: &UdpSocket,
+        size: libc::c_int,
+    ) -> io::Result<()> {
+        update_option(socket, libc::SOL_SOCKET, libc::SO_RCVBUF, size)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(super) fn update_do_not_fragment(socket: &UdpSocket) -> io::Result<()> {
+        if socket.local_addr()?.is_ipv6() {
+            update_option(
+                socket,
+                libc::IPPROTO_IPV6,
+                libc::IPV6_MTU_DISCOVER,
+                libc::IPV6_PMTUDISC_DO,
+            )?;
+            if read_option(socket, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY)? != 0 {
+                return Ok(());
+            }
+        }
+        update_option(
+            socket,
+            libc::IPPROTO_IP,
+            libc::IP_MTU_DISCOVER,
+            libc::IP_PMTUDISC_DO,
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn update_do_not_fragment(socket: &UdpSocket) -> io::Result<()> {
+        if socket.local_addr()?.is_ipv6() {
+            return update_option(socket, libc::IPPROTO_IPV6, libc::IPV6_DONTFRAG, 1);
+        }
+        update_option(socket, libc::IPPROTO_IP, libc::IP_DONTFRAG, 1)
+    }
+
+    #[cfg(all(target_vendor = "apple", not(target_os = "macos")))]
+    pub(super) fn update_do_not_fragment(_socket: &UdpSocket) -> io::Result<()> {
+        Ok(())
+    }
+
     pub(super) fn receive_from(
         _receiver: &Receiver,
         socket: &UdpSocket,
@@ -202,17 +247,21 @@ mod platform {
     use winapi::shared::guiddef::GUID;
     use winapi::shared::minwindef::DWORD;
     use winapi::shared::minwindef::ULONG;
+    use winapi::shared::winerror::ERROR_CALL_NOT_IMPLEMENTED;
     use winapi::shared::ws2def::AF_INET;
     use winapi::shared::ws2def::AF_INET6;
     use winapi::shared::ws2def::IPPROTO_IP;
     use winapi::shared::ws2def::IPPROTO_IPV6;
     use winapi::shared::ws2def::SIO_GET_EXTENSION_FUNCTION_POINTER;
+    use winapi::shared::ws2def::SO_RCVBUF;
     use winapi::shared::ws2def::SOCKADDR;
     use winapi::shared::ws2def::SOCKADDR_IN;
     use winapi::shared::ws2def::SOCKADDR_STORAGE;
+    use winapi::shared::ws2def::SOL_SOCKET;
     use winapi::shared::ws2def::WSABUF;
     use winapi::shared::ws2def::WSACMSGHDR;
     use winapi::shared::ws2def::WSAMSG;
+    use winapi::shared::ws2ipdef::IP_DONTFRAGMENT;
     use winapi::shared::ws2ipdef::IPV6_V6ONLY;
     use winapi::shared::ws2ipdef::SOCKADDR_IN6_LH;
     use winapi::um::mswsock::LPFN_WSARECVMSG;
@@ -233,6 +282,8 @@ mod platform {
     pub(super) const IPV6_ECN: c_int = 50;
 
     const IPV6_RECVECN: c_int = 50;
+
+    pub(super) const NOT_IMPLEMENTED_ERRORS: [c_int; 1] = [ERROR_CALL_NOT_IMPLEMENTED as c_int];
 
     pub(super) const fn align_control_header(length: usize) -> usize {
         let alignment = mem::align_of::<WSACMSGHDR>();
@@ -260,7 +311,7 @@ mod platform {
         socket.as_raw_socket() as SOCKET
     }
 
-    fn read_option(socket: &UdpSocket, level: c_int, name: c_int) -> io::Result<c_int> {
+    pub(super) fn read_option(socket: &UdpSocket, level: c_int, name: c_int) -> io::Result<c_int> {
         let mut value: c_int = 0;
         let mut length = mem::size_of::<c_int>() as c_int;
         let result = unsafe {
@@ -399,6 +450,23 @@ mod platform {
         })
     }
 
+    pub(super) fn update_receive_buffer_size(socket: &UdpSocket, size: c_int) -> io::Result<()> {
+        update_option(socket, SOL_SOCKET, SO_RCVBUF, size)?;
+        if read_option(socket, SOL_SOCKET, SO_RCVBUF)? < size {
+            return Err(io::Error::other(
+                "the socket receive buffer size cannot be changed",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn update_do_not_fragment(socket: &UdpSocket) -> io::Result<()> {
+        if socket.local_addr()?.is_ipv6() {
+            return Ok(());
+        }
+        update_option(socket, IPPROTO_IP, IP_DONTFRAGMENT, 1)
+    }
+
     pub(super) fn receive_from(
         receiver: &Receiver,
         socket: &UdpSocket,
@@ -461,10 +529,20 @@ mod platform {
 
     use crate::EcnCodepoint;
 
+    pub(super) const NOT_IMPLEMENTED_ERRORS: [i32; 0] = [];
+
     pub(super) struct Receiver;
 
     pub(super) fn create_receiver(_socket: &UdpSocket) -> io::Result<Receiver> {
         Ok(Receiver)
+    }
+
+    pub(super) fn update_receive_buffer_size(_socket: &UdpSocket, _size: i32) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub(super) fn update_do_not_fragment(_socket: &UdpSocket) -> io::Result<()> {
+        Ok(())
     }
 
     pub(super) fn receive_from(
@@ -477,13 +555,25 @@ mod platform {
     }
 }
 
+fn check_not_implemented(error: &io::Error) -> bool {
+    error
+        .raw_os_error()
+        .is_some_and(|code| platform::NOT_IMPLEMENTED_ERRORS.contains(&code))
+}
+
 pub(crate) struct EcnSocket {
-    pub(crate) udp_socket: Arc<UdpSocket>,
+    pub(crate) udp_socket: UdpSocket,
     receiver: platform::Receiver,
 }
 
 impl EcnSocket {
-    pub(crate) fn create(udp_socket: Arc<UdpSocket>) -> io::Result<Self> {
+    pub(crate) fn create(udp_socket: UdpSocket) -> io::Result<Self> {
+        platform::update_receive_buffer_size(&udp_socket, CHROMIUM_RECEIVE_BUFFER_SIZE)?;
+        if let Err(error) = platform::update_do_not_fragment(&udp_socket)
+            && !check_not_implemented(&error)
+        {
+            return Err(error);
+        }
         let receiver = platform::create_receiver(&udp_socket)?;
         Ok(EcnSocket {
             udp_socket,
@@ -678,7 +768,7 @@ mod tests {
     fn bind_pair(address: IpAddr) -> (EcnSocket, std::net::UdpSocket) {
         let receiver = std::net::UdpSocket::bind(SocketAddr::new(address, 0)).unwrap();
         receiver.set_nonblocking(true).unwrap();
-        let receiver = EcnSocket::create(Arc::new(UdpSocket::from_std(receiver))).unwrap();
+        let receiver = EcnSocket::create(UdpSocket::from_std(receiver)).unwrap();
         let sender = std::net::UdpSocket::bind(SocketAddr::new(address, 0)).unwrap();
         (receiver, sender)
     }
@@ -749,6 +839,135 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    #[test]
+    fn a_quic_socket_asks_for_a_larger_receive_buffer_than_the_system_gives_by_default() {
+        let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let untouched = UdpSocket::from_std(std::net::UdpSocket::bind(address).unwrap());
+        let (configured, _) = bind_pair(address.ip());
+        let read = |socket: &UdpSocket| {
+            platform::read_option(socket, libc::SOL_SOCKET, libc::SO_RCVBUF).unwrap()
+        };
+
+        assert!(
+            read(&configured.udp_socket) > read(&untouched),
+            "QuicSessionPool sets kQuicSocketReceiveBufferSize, 1 MB, through UDPSocketPosix::SetReceiveBufferSize; the system grants as much of it as its limit allows"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_quic_socket_has_the_receive_buffer_chrome_sets_on_windows() {
+        use winapi::shared::ws2def::SO_RCVBUF;
+        use winapi::shared::ws2def::SOL_SOCKET;
+
+        let (socket, _) = bind_pair(IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+        assert_eq!(
+            platform::read_option(&socket.udp_socket, SOL_SOCKET, SO_RCVBUF).unwrap(),
+            CHROMIUM_RECEIVE_BUFFER_SIZE,
+            "QuicSessionPool sets kQuicSocketReceiveBufferSize, 1 MB, and UDPSocketWin::SetReceiveBufferSize fails unless getsockopt then reads at least that"
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_quic_socket_forbids_fragmentation_on_both_families_as_chrome_sets_it_on_linux() {
+        let (ipv4, _) = bind_pair(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let (ipv6, _) = bind_pair(IpAddr::V6(Ipv6Addr::LOCALHOST));
+        let read = |socket: &EcnSocket, level, name| {
+            platform::read_option(&socket.udp_socket, level, name).unwrap()
+        };
+        let is_ipv6_only = read(&ipv6, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY) != 0;
+
+        assert_eq!(
+            (
+                read(&ipv4, libc::IPPROTO_IP, libc::IP_MTU_DISCOVER),
+                read(&ipv6, libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER),
+                is_ipv6_only
+                    || read(&ipv6, libc::IPPROTO_IP, libc::IP_MTU_DISCOVER) == libc::IP_PMTUDISC_DO,
+            ),
+            (libc::IP_PMTUDISC_DO, libc::IPV6_PMTUDISC_DO, true),
+            "UDPSocketPosix::SetDoNotFragment sets IP_MTU_DISCOVER to IP_PMTUDISC_DO on an IPv4 socket, and IPV6_MTU_DISCOVER to IPV6_PMTUDISC_DO on an IPv6 socket, which also gets IP_PMTUDISC_DO unless it is IPV6_V6ONLY"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_quic_socket_forbids_fragmentation_on_both_families_as_chrome_sets_it_on_macos() {
+        let (ipv4, _) = bind_pair(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let (ipv6, _) = bind_pair(IpAddr::V6(Ipv6Addr::LOCALHOST));
+        let read = |socket: &EcnSocket, level, name| {
+            platform::read_option(&socket.udp_socket, level, name).unwrap()
+        };
+
+        assert_eq!(
+            (
+                read(&ipv4, libc::IPPROTO_IP, libc::IP_DONTFRAG) != 0,
+                read(&ipv6, libc::IPPROTO_IPV6, libc::IPV6_DONTFRAG) != 0,
+            ),
+            (true, true),
+            "UDPSocketPosix::SetDoNotFragment sets IP_DONTFRAG on an IPv4 socket and IPV6_DONTFRAG on an IPv6 socket on macOS"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_quic_socket_forbids_fragmentation_on_ipv4_only_as_chrome_sets_it_on_windows() {
+        use winapi::ctypes::c_int;
+        use winapi::shared::ws2def::IPPROTO_IP;
+        use winapi::shared::ws2def::IPPROTO_IPV6;
+        use winapi::shared::ws2ipdef::IP_DONTFRAGMENT;
+        use winapi::shared::ws2ipdef::IPV6_DONTFRAG;
+
+        let (ipv4, _) = bind_pair(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let (ipv6, _) = bind_pair(IpAddr::V6(Ipv6Addr::LOCALHOST));
+        let read = |socket: &EcnSocket, level, name| {
+            platform::read_option(&socket.udp_socket, level, name).unwrap()
+        };
+
+        assert_eq!(
+            (
+                read(&ipv4, IPPROTO_IP, IP_DONTFRAGMENT),
+                read(&ipv6, IPPROTO_IPV6 as c_int, IPV6_DONTFRAG),
+            ),
+            (1, 0),
+            "UDPSocketWin::SetDoNotFragment sets IP_DONTFRAGMENT on an IPv4 socket and returns OK without touching an IPv6 socket"
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    #[test]
+    fn only_an_option_the_system_does_not_implement_leaves_a_quic_socket_fragmentable() {
+        assert_eq!(
+            [
+                libc::ENOSYS,
+                libc::ENOTSUP,
+                libc::ENOPROTOOPT,
+                libc::EINVAL,
+                libc::EACCES
+            ]
+            .map(|code| check_not_implemented(&io::Error::from_raw_os_error(code))),
+            [true, true, true, false, false],
+            "QuicSessionPool ignores the ERR_NOT_IMPLEMENTED that MapSystemError makes of ENOSYS, ENOTSUP and ENOPROTOOPT when SetDoNotFragment fails, and fails the session on any other error"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_an_option_windows_does_not_implement_leaves_a_quic_socket_fragmentable() {
+        use winapi::shared::winerror::ERROR_CALL_NOT_IMPLEMENTED;
+        use winapi::um::winsock2::WSAEINVAL;
+        use winapi::um::winsock2::WSAENOPROTOOPT;
+
+        assert_eq!(
+            [ERROR_CALL_NOT_IMPLEMENTED as i32, WSAENOPROTOOPT, WSAEINVAL]
+                .map(|code| check_not_implemented(&io::Error::from_raw_os_error(code))),
+            [true, false, false],
+            "QuicSessionPool ignores the ERR_NOT_IMPLEMENTED that MapSystemError makes of ERROR_CALL_NOT_IMPLEMENTED when SetDoNotFragment fails, and fails the session on any other error, WSAENOPROTOOPT included"
+        );
     }
 
     #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
