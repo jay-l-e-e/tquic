@@ -111,17 +111,6 @@ pub enum Http3Event {
 
     /// GOAWAY was received from the peer.
     GoAway,
-
-    /// PRIORITY_UPDATE was received from the peer.
-    ///
-    /// Note that `PriorityUpdate` event was edge-triggered, it will not be triggered
-    /// again until the last PRIORITY_UPDATE has been read.
-    PriorityUpdate,
-}
-
-/// An HTTP/3 header list.
-pub struct Http3Headers<'a> {
-    pub(crate) headers: &'a Vec<Header>,
 }
 
 /// A trait for types with name and value.
@@ -215,9 +204,6 @@ pub trait Http3Handler {
     /// Called when the stream receives a RESET_STREAM frame from the peer, or is
     /// reset because its field section exceeded the local SETTINGS_MAX_FIELD_SECTION_SIZE.
     fn on_stream_reset(&self, stream_id: u64, error_code: u64);
-
-    /// Called when the stream priority is updated.
-    fn on_stream_priority_update(&self, stream_id: u64);
 
     /// Called when the connection receives a GOAWAY frame from the peer.
     fn on_conn_goaway(&self, stream_id: u64);

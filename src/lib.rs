@@ -26,7 +26,7 @@
 //!   unit testing, integration testing,
 //!   interoperability testing, and protocol conformance testing.
 //! * **Easy to Use**: TQUIC is easy to use, supporting flexible configuration
-//!   and detailed observability. It offers APIs for Rust/C/C++.
+//!   and detailed observability. It offers an API for Rust.
 //! * **Powered by Rust**: TQUIC is written in a memory-safe language, making it
 //!   immune to Buffer Overflow vulnerability and other memory-related bugs.
 //! * **Rich Features**: TQUIC supports all big features conforming with QUIC,
@@ -43,36 +43,22 @@
 //!
 //! ## Feature flags
 //!
-//! TQUIC defines several feature flags to reduce the amount of compiled code
-//! and dependencies:
-//!
-//! * `ffi`: Build and expose the FFI API
 //! * `qlog`: Enable support for qlog
-//! * `h3`: Enable support for HTTP/3
 
-#![allow(unused_imports)]
-#![allow(dead_code)]
-#![allow(unexpected_cfgs)]
 #![allow(mismatched_lifetime_syntaxes)]
 #![allow(clippy::uninlined_format_args)]
 
 use std::cmp;
 use std::collections::VecDeque;
 use std::fmt;
-use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time;
 use std::time::Duration;
 use std::time::Instant;
 
-use bytes::Buf;
-use bytes::BufMut;
 use log::debug;
 use rand::RngCore;
-use ring::aead;
-use ring::aead::LessSafeKey;
-use ring::aead::UnboundKey;
 use ring::hmac;
 use rustc_hash::FxHashSet;
 
@@ -81,7 +67,6 @@ use crate::connection::stream;
 use crate::tls::TlsSession;
 use crate::token::ResetToken;
 use crate::trans_param::TransportParams;
-use rand::Rng;
 
 /// The current QUIC wire version.
 pub const QUIC_VERSION: u32 = QUIC_VERSION_V1;
@@ -160,20 +145,12 @@ const MAX_ACK_RANGES: usize = 255;
 /// Default outgoing udp datagram payloads size.
 const DEFAULT_SEND_UDP_PAYLOAD_SIZE: usize = 1250;
 
-/// An endpoint MUST limit the amount of data it sends to the unvalidated
-/// address to three times the amount of data received from that address.
-const ANTI_AMPLIFICATION_FACTOR: usize = 3;
-
 /// The RECOMMENDED value of the timer granularity is 1 millisecond.
 /// See RFC 9002 Section 6.1
 pub const TIMER_GRANULARITY: Duration = Duration::from_millis(1);
 
 /// The largest count of streams for each type.
 const MAX_STREAMS_PER_TYPE: u64 = 1 << 60;
-
-/// Represents the minimum multiple by which the connection flow control window
-/// needs to be greater than the stream flow control window.
-const CONNECTION_WINDOW_FACTOR: f64 = 1.5;
 
 const INITIAL_RTT: Duration = Duration::from_millis(100);
 
@@ -187,7 +164,6 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// Connection Id is an identifier used to identify a QUIC connection
 /// at an endpoint.
-#[repr(C)]
 #[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Default)]
 pub struct ConnectionId {
     /// length of cid
@@ -364,27 +340,8 @@ pub struct Config {
 
     max_idle_timeout_before_handshake: time::Duration,
 
-    /// Maximum number of concurrent connections.
-    max_concurrent_conns: u32,
-
-    /// Maximum size of the receiver connection flow control window.
-    max_connection_window: u64,
-
-    /// Maximum size of the receiver stream flow control window.
-    max_stream_window: u64,
-
-    /// Uses Retry packets to reduce load on servers by forcing the client to
-    /// prove ownership of its address
-    retry: bool,
-
     /// Enable stateless reset or not.
     stateless_reset: bool,
-
-    /// Duration after a retry token was issued for which it's considered valid.
-    address_token_lifetime: Duration,
-
-    /// Key for address token generation.
-    address_token_key: Vec<LessSafeKey>,
 
     /// Key for stateless reset token generation.
     reset_token_key: hmac::Key,
@@ -396,14 +353,8 @@ pub struct Config {
     /// Applicable to Client only.
     omit_client_initial_scid: bool,
 
-    /// Anti-amplification factor.
-    anti_amplification_factor: usize,
-
     /// Maximum numbers of packets sent in a batch.
     send_batch_size: usize,
-
-    /// Buffer size for early incoming zero rtt packets, in packets.
-    zerortt_buffer_size: usize,
 
     /// The maximum number of undecryptable packets that can be stored by one connection, in packets.
     max_undecryptable_packets: usize,
@@ -463,19 +414,11 @@ impl Config {
             local_transport_params,
             max_handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             max_idle_timeout_before_handshake: time::Duration::ZERO,
-            max_concurrent_conns: 1000000,
-            max_connection_window: stream::MAX_CONNECTION_WINDOW,
-            max_stream_window: stream::MAX_STREAM_WINDOW,
-            retry: false,
             stateless_reset: true,
-            address_token_lifetime: Duration::from_secs(86400),
-            address_token_key: Self::rand_address_token_key()?,
             reset_token_key,
             cid_len: 8,
             omit_client_initial_scid: true,
-            anti_amplification_factor: ANTI_AMPLIFICATION_FACTOR,
             send_batch_size: 64,
-            zerortt_buffer_size: 1000,
             max_undecryptable_packets: 10,
             recovery: RecoveryConfig::default(),
             multipath: MultipathConfig::default(),
@@ -484,7 +427,7 @@ impl Config {
     }
 
     /// Set the `max_idle_timeout` transport parameter in milliseconds.
-    /// Idle timeout is disabled by default.
+    /// The default value is `30000`.
     pub fn set_max_idle_timeout(&mut self, v: u64) {
         self.local_transport_params.max_idle_timeout = cmp::min(v, VINT_MAX);
     }
@@ -500,7 +443,7 @@ impl Config {
 
     /// Set the `max_udp_payload_size` transport parameter in bytes. It limits
     /// the size of UDP payloads that the endpoint is willing to receive. The
-    /// default value is `65527`.
+    /// default value is `1472`.
     pub fn set_recv_udp_payload_size(&mut self, v: u16) {
         self.local_transport_params.max_udp_payload_size = cmp::min(v as u64, VINT_MAX);
     }
@@ -550,51 +493,46 @@ impl Config {
 
     /// Set the maximum outgoing UDP payload size in bytes.
     /// It corresponds to the maximum datagram size that DPLPMTUD tries to discovery.
-    /// The default value is `1200` which means let DPLPMTUD choose a value.
+    /// The default value is `1250` which means let DPLPMTUD choose a value.
     pub fn set_send_udp_payload_size(&mut self, v: usize) {
         self.recovery.max_datagram_size = cmp::max(v, DEFAULT_SEND_UDP_PAYLOAD_SIZE);
     }
 
     /// Set the `initial_max_data` transport parameter. It means the initial
     /// value for the maximum amount of data that can be sent on the connection.
-    /// The value is capped by the setting `max_connection_window`.
-    /// The default value is `10485760`.
+    /// The default value is `15728640`.
     pub fn set_initial_max_data(&mut self, v: u64) {
-        self.local_transport_params.initial_max_data = cmp::min(v, self.max_connection_window);
+        self.local_transport_params.initial_max_data = cmp::min(v, VINT_MAX);
     }
 
     /// Set the `initial_max_stream_data_bidi_local` transport parameter.
-    /// The value is capped by the setting `max_stream_window`.
-    /// The default value is `5242880`.
+    /// The default value is `6291456`.
     pub fn set_initial_max_stream_data_bidi_local(&mut self, v: u64) {
         self.local_transport_params
-            .initial_max_stream_data_bidi_local = cmp::min(v, self.max_stream_window);
+            .initial_max_stream_data_bidi_local = cmp::min(v, VINT_MAX);
     }
 
     /// Set the `initial_max_stream_data_bidi_remote` transport parameter.
-    /// The value is capped by the setting `max_stream_window`.
-    /// The default value is `2097152`.
+    /// The default value is `6291456`.
     pub fn set_initial_max_stream_data_bidi_remote(&mut self, v: u64) {
         self.local_transport_params
-            .initial_max_stream_data_bidi_remote = cmp::min(v, self.max_stream_window);
+            .initial_max_stream_data_bidi_remote = cmp::min(v, VINT_MAX);
     }
 
     /// Set the `initial_max_stream_data_uni` transport parameter.
-    /// The value is capped by the setting `max_stream_window`.
-    /// The default value is `1048576`.
+    /// The default value is `6291456`.
     pub fn set_initial_max_stream_data_uni(&mut self, v: u64) {
-        self.local_transport_params.initial_max_stream_data_uni =
-            cmp::min(v, self.max_stream_window);
+        self.local_transport_params.initial_max_stream_data_uni = cmp::min(v, VINT_MAX);
     }
 
     /// Set the `initial_max_streams_bidi` transport parameter.
-    /// The default value is `200`.
+    /// The default value is `100`.
     pub fn set_initial_max_streams_bidi(&mut self, v: u64) {
         self.local_transport_params.initial_max_streams_bidi = cmp::min(v, VINT_MAX);
     }
 
     /// Set the `initial_max_streams_uni` transport parameter.
-    /// The default value is `100`.
+    /// The default value is `103`.
     pub fn set_initial_max_streams_uni(&mut self, v: u64) {
         self.local_transport_params.initial_max_streams_uni = cmp::min(v, VINT_MAX);
     }
@@ -732,61 +670,11 @@ impl Config {
         self.multipath.multipath_algorithm = v;
     }
 
-    /// Set the maximum size of the connection flow control window.
-    /// The default value is MAX_CONNECTION_WINDOW (15 MB).
-    pub fn set_max_connection_window(&mut self, v: u64) {
-        self.max_connection_window = cmp::min(v, VINT_MAX);
-    }
-
-    /// Set the maximum size of the stream flow control window.
-    /// The value should not be greater than the setting `max_connection_window`.
-    /// The default value is MAX_STREAM_WINDOW (6 MB).
-    pub fn set_max_stream_window(&mut self, v: u64) {
-        self.max_stream_window = cmp::min(v, VINT_MAX);
-    }
-
-    /// Set the maximum number of concurrent connections.
-    /// The default value is `1000000`
-    pub fn set_max_concurrent_conns(&mut self, v: u32) {
-        self.max_concurrent_conns = v;
-    }
-
     /// Set the key for reset token generation.
     /// Applicable to Server only.
     pub fn set_reset_token_key(&mut self, v: [u8; 64]) {
         // HMAC-SHA256 use a 512-bit block length
         self.reset_token_key = hmac::Key::new(hmac::HMAC_SHA256, &v);
-    }
-
-    /// Set the lifetime of address token.
-    /// Applicable to Server only.
-    pub fn set_address_token_lifetime(&mut self, seconds: u64) {
-        self.address_token_lifetime = Duration::from_secs(seconds);
-    }
-
-    /// Set the key for address token generation.
-    /// Applicable to Server only.
-    pub fn set_address_token_key(&mut self, keys: Vec<[u8; 16]>) -> Result<()> {
-        if keys.is_empty() {
-            return Err(Error::InvalidConfig("address token key empty".into()));
-        }
-
-        let mut address_token_key = vec![];
-        for key in keys {
-            // AES-128 uses a 128-bit key length
-            let key = UnboundKey::new(&aead::AES_128_GCM, &key).map_err(|_| Error::CryptoFail)?;
-            let key = LessSafeKey::new(key);
-            address_token_key.push(key);
-        }
-        self.address_token_key = address_token_key;
-
-        Ok(())
-    }
-
-    /// Set whether stateless retry is allowed. Default is not allowed.
-    /// Applicable to Server only.
-    pub fn enable_retry(&mut self, enable_retry: bool) {
-        self.retry = enable_retry;
     }
 
     /// Set whether a received stateless reset closes its connection.
@@ -811,29 +699,10 @@ impl Config {
         self.omit_client_initial_scid
     }
 
-    /// Set the anti-amplification factor.
-    ///
-    /// The server limits the data sent to an unvalidated address to
-    /// `anti_amplification_factor` times the received data.
-    pub fn set_anti_amplification_factor(&mut self, v: usize) {
-        self.anti_amplification_factor = cmp::max(v, ANTI_AMPLIFICATION_FACTOR);
-    }
-
     /// Set the batch size for sending packets.
     /// Applicable to Endpoint only.
     pub fn set_send_batch_size(&mut self, v: usize) {
         self.send_batch_size = cmp::max(v, 1);
-    }
-
-    /// Set the buffer size for disordered zerortt packets on the server.
-    /// The default value is `1000`. A value of 0 will be treated as default value.
-    /// Applicable to Server only.
-    pub fn set_zerortt_buffer_size(&mut self, v: usize) {
-        if v > 0 {
-            self.zerortt_buffer_size = v;
-        } else {
-            self.zerortt_buffer_size = 1000;
-        }
     }
 
     /// Set the maximum number of undecryptable packets that can be stored by one connection.
@@ -867,15 +736,6 @@ impl Config {
         tls_config_selector: Arc<dyn tls::TlsConfigSelector>,
     ) {
         self.tls_config_selector = Some(tls_config_selector);
-    }
-
-    /// Generate random address token key.
-    fn rand_address_token_key() -> Result<Vec<LessSafeKey>> {
-        let mut key = [0_u8; 16];
-        rand::rng().fill_bytes(&mut key);
-        Ok(vec![LessSafeKey::new(
-            UnboundKey::new(&aead::AES_128_GCM, &key).map_err(|_| Error::CryptoFail)?,
-        )])
     }
 
     /// Create new tls session.
@@ -1153,7 +1013,6 @@ pub trait PacketSendHandler {
 }
 
 /// The stream's side to shutdown.
-#[repr(C)]
 #[derive(PartialEq, Eq)]
 pub enum Shutdown {
     /// Stop receiving data on the stream.
@@ -1173,7 +1032,6 @@ pub enum PathEvent {
 }
 
 /// Statistics about path
-#[repr(C)]
 #[derive(Default)]
 pub struct PathStats {
     /// The number of QUIC packets received.
@@ -1352,6 +1210,7 @@ pub use crate::tls::TlsConfigSelector;
 #[path = "connection/connection.rs"]
 pub mod connection;
 
+#[allow(dead_code)]
 #[path = "congestion_control/congestion_control.rs"]
 mod congestion_control;
 
@@ -1365,17 +1224,9 @@ mod tls;
 pub mod h3;
 
 #[cfg(feature = "qlog")]
+#[allow(dead_code)]
 #[path = "qlog/qlog.rs"]
 mod qlog;
-
-#[cfg(feature = "ffi")]
-mod ffi;
-
-// Note: Workaround for the module path issue in cbindgen.
-// DON'T enable this feature when building with cargo.
-#[cfg(feature = "cbindgen")]
-#[path = "h3/connection.rs"]
-mod h3_connection;
 
 pub mod client;
 mod codec;

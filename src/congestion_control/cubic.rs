@@ -12,15 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
-
-use log::*;
 
 use super::CongestionController;
 use super::CongestionStats;
 use super::HystartPlusPlus;
+use super::SEGMENT_SIZE;
 use crate::RecoveryConfig;
 use crate::connection::rtt::RttEstimator;
 use crate::connection::space::SentPacket;
@@ -73,8 +71,8 @@ pub struct CubicConfig {
     /// The threshold for slow start in bytes.
     slow_start_thresh: u64,
 
-    /// Max datagram size in bytes.
-    max_datagram_size: u64,
+    /// Segment size in bytes, the unit in which the window grows.
+    segment_size: u64,
 
     /// Enable Hystart++, default to true.
     hystart_enabled: bool,
@@ -88,12 +86,9 @@ pub struct CubicConfig {
 
 impl CubicConfig {
     pub fn from(conf: &RecoveryConfig) -> Self {
-        let max_datagram_size = conf.max_datagram_size as u64;
-        let min_congestion_window = conf.min_congestion_window.saturating_mul(max_datagram_size);
-        let initial_congestion_window = conf
-            .initial_congestion_window
-            .saturating_mul(max_datagram_size);
-        let slow_start_thresh = conf.slow_start_thresh.saturating_mul(max_datagram_size);
+        let min_congestion_window = conf.min_congestion_window.saturating_mul(SEGMENT_SIZE);
+        let initial_congestion_window = conf.initial_congestion_window.saturating_mul(SEGMENT_SIZE);
+        let slow_start_thresh = conf.slow_start_thresh.saturating_mul(SEGMENT_SIZE);
         let initial_rtt = Some(conf.initial_rtt);
 
         Self {
@@ -103,7 +98,7 @@ impl CubicConfig {
             initial_congestion_window,
             slow_start_thresh,
             initial_rtt,
-            max_datagram_size,
+            segment_size: SEGMENT_SIZE,
             hystart_enabled: true,
             fast_convergence_enabled: true,
         }
@@ -145,9 +140,9 @@ impl CubicConfig {
         self
     }
 
-    /// Update max datagram size.
-    fn set_max_datagram_size(&mut self, max_datagram_size: u64) -> &mut Self {
-        self.max_datagram_size = max_datagram_size;
+    /// Update segment size.
+    fn set_segment_size(&mut self, segment_size: u64) -> &mut Self {
+        self.segment_size = segment_size;
         self
     }
 }
@@ -157,11 +152,11 @@ impl Default for CubicConfig {
         Self {
             c: C,
             beta: BETA,
-            min_congestion_window: 2 * crate::DEFAULT_SEND_UDP_PAYLOAD_SIZE as u64,
-            initial_congestion_window: 10 * crate::DEFAULT_SEND_UDP_PAYLOAD_SIZE as u64,
+            min_congestion_window: 2 * SEGMENT_SIZE,
+            initial_congestion_window: 10 * SEGMENT_SIZE,
             slow_start_thresh: u64::MAX,
             initial_rtt: Some(crate::INITIAL_RTT),
-            max_datagram_size: crate::DEFAULT_SEND_UDP_PAYLOAD_SIZE as u64,
+            segment_size: SEGMENT_SIZE,
             hystart_enabled: true,
             fast_convergence_enabled: true,
         }
@@ -192,20 +187,14 @@ pub struct Cubic {
     /// size to W_max if there are no further congestion events.
     k: f64,
 
-    /// CUBIC additive increase factor used in the Reno-friendly region.
-    alpha: f64,
-
     /// Estimated window to achieve the same average window size as Standard TCP.
     w_est: f64,
 
-    /// Cwnd increment during congestion avoidance.
-    cwnd_inc: u64,
+    /// Time of the last congestion event. Packets sent before belong to it.
+    recovery_start: Option<Instant>,
 
-    /// Time of the last recovery event starts.
-    recovery_epoch_start: Option<Instant>,
-
-    /// Sent time of the last packet.
-    last_sent_time: Option<Instant>,
+    /// Time from which the window grows along the cubic curve, none while the application limits it.
+    epoch_start: Option<Instant>,
 
     /// Congestion statistics.
     stats: CongestionStats,
@@ -229,7 +218,6 @@ impl Cubic {
             Duration::from_micros(1),
         );
         let hystart_enabled = config.hystart_enabled;
-        let alpha = 3.0 * (1.0 - config.beta) / (1.0 + config.beta);
         let mut cubic = Self {
             config,
             hystart: HystartPlusPlus::new(hystart_enabled),
@@ -237,11 +225,9 @@ impl Cubic {
             ssthresh,
             w_max: 0_f64,
             k: 0_f64,
-            alpha,
             w_est: 0_f64,
-            cwnd_inc: 0_u64,
-            recovery_epoch_start: None,
-            last_sent_time: None,
+            recovery_start: None,
+            epoch_start: None,
             stats: Default::default(),
             pacing_rate: 0,
             min_pacing_rate: None,
@@ -271,29 +257,48 @@ impl Cubic {
     /// Calculate window increase during congestion avoidance.
     ///
     /// See <https://www.rfc-editor.org/rfc/rfc9438.html#name-window-increase-function>.
-    fn w_cubic(&self, t: Duration, max_datagram_size: u64) -> f64 {
+    fn w_cubic(&self, t: Duration) -> f64 {
         // W_cubic(t) = C*(t-K)^3 + W_max
-        self.config.c * (t.as_secs_f64() - self.k).powi(3) * max_datagram_size as f64 + self.w_max
-    }
-
-    /// Calculate window estimation to achieves approximately the same average window size as Reno.
-    ///
-    /// See <https://www.rfc-editor.org/rfc/rfc9438.html#name-reno-friendly-region>.
-    fn w_est(&self, acked_bytes: u64, max_datagram_size: u64) -> f64 {
-        // W_est = W_est + [3*(1-beta_cubic)/(1+beta_cubic)] * (segments_acked/cwnd)
-        self.w_est + self.alpha * acked_bytes as f64 / self.cwnd as f64 * max_datagram_size as f64
+        self.config.c * (t.as_secs_f64() - self.k).powi(3) * self.config.segment_size as f64
+            + self.w_max
     }
 
     /// Calculate parameter K.
     ///
     /// See <https://www.rfc-editor.org/rfc/rfc9438.html#name-window-increase-function>.
-    fn cubic_k(&self, cwnd: u64, max_datagram_size: u64) -> f64 {
+    fn cubic_k(&self, cwnd: u64) -> f64 {
         // K = cubic_root((W_max - cwnd_epoch)/C).
         if self.w_max > cwnd as f64 {
-            ((self.w_max - cwnd as f64) / max_datagram_size as f64 / self.config.c).cbrt()
+            ((self.w_max - cwnd as f64) / self.config.segment_size as f64 / self.config.c).cbrt()
         } else {
             0.0
         }
+    }
+
+    /// Return the window after an ACK during congestion avoidance.
+    // Chrome grows the window in the same way.
+    // https://quiche.googlesource.com/quiche/+/ac027f3065b8dcdf268386040785a5dc759f79a9/quiche/quic/core/congestion_control/cubic_bytes.cc
+    fn grow_window(&mut self, now: Instant, acked_bytes: u64, min_rtt: Duration) -> u64 {
+        let epoch_start = match self.epoch_start {
+            Some(epoch_start) => epoch_start,
+
+            None => {
+                self.epoch_start = Some(now);
+                self.w_max = self.w_max.max(self.cwnd as f64);
+                self.k = self.cubic_k(self.cwnd);
+                self.w_est = self.cwnd as f64;
+
+                now
+            }
+        };
+        let elapsed = now.saturating_duration_since(epoch_start);
+        let target = self
+            .w_cubic(elapsed.saturating_add(min_rtt))
+            .min((self.cwnd + acked_bytes / 2) as f64);
+
+        self.w_est += ALPHA * acked_bytes as f64 * self.config.segment_size as f64 / self.w_est;
+
+        target.max(self.w_est) as u64
     }
 }
 
@@ -303,19 +308,6 @@ impl CongestionController for Cubic {
     }
 
     fn on_sent(&mut self, now: Instant, packet: &mut SentPacket, bytes_in_flight: u64) {
-        // Better follow cubic curve after idle period.
-        // See <https://github.com/torvalds/linux/commit/30927520dbae297182990bb21d08762bcc35ce1d>.
-        if bytes_in_flight == 0
-            && let Some(last_sent_time) = self.last_sent_time
-            && let Some(recovery_epoch_start) = self.recovery_epoch_start
-        {
-            // Shifted later in time by the amount of the idle period.
-            self.recovery_epoch_start = Some(
-                recovery_epoch_start + packet.time_sent.saturating_duration_since(last_sent_time),
-            );
-        }
-
-        self.last_sent_time = Some(packet.time_sent);
         self.hystart.on_sent(packet.pkt_num);
 
         // Statistics.
@@ -358,83 +350,27 @@ impl CongestionController for Cubic {
                 .saturating_add(acked_bytes);
         }
 
-        if app_limited || self.in_recovery(sent_time) || rtt.smoothed_rtt().is_zero() {
+        if self.in_recovery(sent_time) || rtt.smoothed_rtt().is_zero() {
+            return;
+        }
+
+        if app_limited {
+            self.epoch_start = None;
+
             return;
         }
 
         if self.in_slow_start() {
-            // In slow start
+            // In slow start, where Chrome adds a whole segment for each acked packet
             self.cwnd = self.cwnd.saturating_add(
                 self.hystart
-                    .cwnd_increment(acked_bytes, self.config.max_datagram_size),
+                    .cwnd_increment(self.config.segment_size, self.config.segment_size),
             );
 
             self.hystart
                 .on_ack(packet.pkt_num, acked_bytes, rtt.latest_rtt());
         } else {
-            // Congestion avoidance.
-            let duration_since_recovery: Duration;
-
-            if let Some(recovery_start) = self.recovery_epoch_start {
-                // Congestion event happened.
-                duration_since_recovery = now.saturating_duration_since(recovery_start);
-            } else {
-                // No congestion event happened. Initialize here.
-                self.recovery_epoch_start = Some(now);
-                self.w_max = self.cwnd as f64;
-                self.k = 0_f64;
-                self.w_est = self.cwnd as f64;
-                self.alpha = ALPHA;
-
-                duration_since_recovery = Duration::ZERO;
-            }
-
-            // Update W_cubic and target:
-            //  `target = W_cubic(t+RTT).clamp(cwnd, 1.5*cwnd)`
-            // as <https://www.rfc-editor.org/rfc/rfc9438.html#name-window-increase-function>.
-            let mut target = self.w_cubic(
-                duration_since_recovery.saturating_add(rtt.smoothed_rtt()),
-                self.config.max_datagram_size,
-            );
-
-            target = target.clamp(self.cwnd as f64, 1.5 * self.cwnd as f64);
-
-            // Update w_est
-            // as <https://www.rfc-editor.org/rfc/rfc9438.html#name-reno-friendly-region>.
-            self.w_est = self.w_est(acked_bytes, self.config.max_datagram_size);
-
-            // Once West has grown to reach the cwnd at the time of most recently setting ssthresh
-            // -- that is, West >= cwnd_prior -- the sender SHOULD set alpha_cubic to 1 to ensure
-            // that it can achieve the same congestion window increment rate as Reno.
-            if self.w_est >= self.w_max {
-                self.alpha = 1.0_f64;
-            }
-
-            let mut cwnd = self.cwnd;
-
-            let w_cubic_t = self.w_cubic(duration_since_recovery, self.config.max_datagram_size);
-
-            if w_cubic_t < self.w_est {
-                // See <https://www.rfc-editor.org/rfc/rfc9438.html#name-reno-friendly-region>.
-                // When receiving a new ACK in congestion avoidance (where cwnd could be greater than or
-                // less than Wmax), CUBIC checks whether Wcubic(t) is less than West. If so, CUBIC is in
-                // the Reno-friendly region and cwnd SHOULD be set to West at each reception of a new ACK
-                cwnd = cwnd.max(self.w_est as u64);
-            } else {
-                // Increment in concave and convex region is calculated as:
-                //  (target - cwnd)/cwnd
-                // See <https://www.rfc-editor.org/rfc/rfc9438.html#name-concave-region>.
-                let cubic_inc =
-                    (target - cwnd as f64) / cwnd as f64 * self.config.max_datagram_size as f64;
-
-                cwnd += cubic_inc as u64;
-            }
-
-            // Update the increment and increase cwnd by max datagram size.
-            self.cwnd_inc += cwnd - self.cwnd;
-            self.cwnd +=
-                self.cwnd_inc / self.config.max_datagram_size * self.config.max_datagram_size;
-            self.cwnd_inc %= self.config.max_datagram_size;
+            self.cwnd = self.grow_window(now, acked_bytes, rtt.min_rtt());
         }
 
         self.pacing_rate = self.compute_pacing_rate(rtt.smoothed_rtt());
@@ -481,7 +417,8 @@ impl CongestionController for Cubic {
         }
 
         // Enter recovery mode.
-        self.recovery_epoch_start = Some(now);
+        self.recovery_start = Some(now);
+        self.epoch_start = None;
 
         // Fast convergence.
         // See <https://www.rfc-editor.org/rfc/rfc9438.html#name-fast-convergence>.
@@ -496,17 +433,8 @@ impl CongestionController for Cubic {
         // Update ssthresh
         // as <https://www.rfc-editor.org/rfc/rfc9438.html#name-multiplicative-decrease>.
         self.ssthresh = (self.cwnd as f64 * self.config.beta) as u64;
-        self.ssthresh = self.ssthresh.max(2 * self.config.max_datagram_size);
-        self.cwnd = self.ssthresh.max(2 * self.config.max_datagram_size);
-
-        self.k = self.cubic_k(self.cwnd, self.config.max_datagram_size);
-
-        self.cwnd_inc = (self.cwnd_inc as f64 * self.config.beta) as u64;
-
-        // W_est is set equal to cwnd_epoch at the start of the congestion avoidance stage,
-        // see <https://www.rfc-editor.org/rfc/rfc9438.html#name-reno-friendly-region>.
-        self.w_est = self.cwnd as f64;
-        self.alpha = ALPHA;
+        self.ssthresh = self.ssthresh.max(2 * self.config.segment_size);
+        self.cwnd = self.ssthresh;
 
         self.hystart.on_congestion_event();
 
@@ -514,13 +442,12 @@ impl CongestionController for Cubic {
         // When persistent congestion is declared, the sender's congestion
         // window MUST be reduced to the minimum congestion window.
         if is_persistent_congestion {
-            self.recovery_epoch_start = None;
+            self.recovery_start = None;
             self.w_max = self.cwnd as f64;
             self.ssthresh = self
                 .config
                 .min_congestion_window
                 .max((self.cwnd as f64 * self.config.beta) as u64);
-            self.cwnd_inc = 0;
             self.cwnd = self.config.min_congestion_window;
         }
     }
@@ -530,7 +457,7 @@ impl CongestionController for Cubic {
     }
 
     fn in_recovery(&self, sent_time: Instant) -> bool {
-        self.recovery_epoch_start.is_some_and(|t| sent_time <= t)
+        self.recovery_start.is_some_and(|t| sent_time <= t)
     }
 
     fn congestion_window(&self) -> u64 {
@@ -564,33 +491,26 @@ impl CongestionController for Cubic {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::packet;
 
     #[test]
     fn cubic_calc_k() {
         let cubic_cfg = CubicConfig::default();
         let mut cubic = Cubic::new(cubic_cfg);
-        let max_datagram_size = 1000;
 
+        cubic.config.set_segment_size(1000);
         cubic.w_max = 10240.0;
 
         // Default settings.
-        assert_eq!(
-            cubic.minimal_window(),
-            2 * crate::DEFAULT_SEND_UDP_PAYLOAD_SIZE as u64
-        );
-        assert_eq!(
-            cubic.initial_window(),
-            10 * crate::DEFAULT_SEND_UDP_PAYLOAD_SIZE as u64
-        );
+        assert_eq!(cubic.minimal_window(), 2 * SEGMENT_SIZE);
+        assert_eq!(cubic.initial_window(), 10 * SEGMENT_SIZE);
 
         // Valid cwnd.
         let cwnd = 7040;
-        assert_eq!(cubic.cubic_k(cwnd, max_datagram_size), 2.0);
+        assert_eq!(cubic.cubic_k(cwnd), 2.0);
 
         // Invalid cwnd (larger than w_max).
         let cwnd = 20000;
-        assert_eq!(cubic.cubic_k(cwnd, max_datagram_size), 0.0);
+        assert_eq!(cubic.cubic_k(cwnd), 0.0);
     }
 
     #[test]
@@ -626,7 +546,6 @@ mod tests {
             bytes_in_flight += pkt_size;
             cubic.on_sent(now, &mut pkts[i as usize], bytes_in_flight);
         }
-        assert_eq!(cubic.last_sent_time.unwrap(), now);
         assert!(cubic.in_slow_start());
         assert_eq!(
             cubic.stats().bytes_sent_in_slow_start,
@@ -635,27 +554,17 @@ mod tests {
         assert_eq!(cubic.stats().bytes_sent_in_total, n_pkts / 2 * pkt_size);
         assert_eq!(cubic.stats().bytes_in_flight, n_pkts / 2 * pkt_size);
 
-        // Assume all sent packets are acked, and recovery epoch starts.
+        // Assume all sent packets are acked.
         bytes_in_flight = 0;
-        cubic.recovery_epoch_start = Some(now + Duration::from_millis(5));
 
         for i in (n_pkts / 2)..n_pkts {
             cubic.on_sent(now, &mut pkts[i as usize], bytes_in_flight);
             bytes_in_flight += pkt_size;
         }
 
-        assert_eq!(
-            cubic.last_sent_time.unwrap(),
-            now + Duration::from_millis(10)
-        );
         assert!(cubic.in_slow_start());
         assert_eq!(cubic.stats().bytes_sent_in_slow_start, n_pkts * pkt_size);
         assert_eq!(cubic.stats().bytes_sent_in_total, n_pkts * pkt_size);
-        // recovery_epoch_start would be delayed to follow better cubic curve.
-        assert_eq!(
-            cubic.recovery_epoch_start,
-            Some(now + Duration::from_millis(5) + Duration::from_millis(10))
-        );
     }
 
     #[test]
@@ -699,7 +608,10 @@ mod tests {
         cubic.end_ack();
         assert!(!cubic.hystart.has_exited());
         assert!(cubic.in_slow_start());
-        assert_eq!(cubic.congestion_window(), cwnd + (n_pkts - 3) * pkt_size);
+        assert_eq!(
+            cubic.congestion_window(),
+            cwnd + (n_pkts - 3) * cubic.config.segment_size
+        );
         assert!(before_on_ack_pacing_rate < cubic.pacing_rate);
         assert!(cubic.min_pacing_rate() < Some(cubic.pacing_rate));
 
@@ -743,16 +655,16 @@ mod tests {
         let mut cubic = Cubic::new(cubic_cfg);
         let now = Instant::now();
 
-        cubic.recovery_epoch_start = Some(now + Duration::from_millis(10));
+        cubic.recovery_start = Some(now + Duration::from_millis(10));
         assert!(cubic.in_recovery(now));
         assert!(!cubic.in_recovery(now + Duration::from_millis(15)));
     }
 
     #[test]
     fn cubic_new_config() {
-        let max_datagram_size: u64 = 1000;
-        let min_cwnd: u64 = 4 * max_datagram_size;
-        let initial_cwnd: u64 = 10 * max_datagram_size;
+        let segment_size: u64 = 1000;
+        let min_cwnd: u64 = 4 * segment_size;
+        let initial_cwnd: u64 = 10 * segment_size;
         let mut cubic_config = CubicConfig::default();
 
         cubic_config.set_c(0.7);
@@ -773,7 +685,55 @@ mod tests {
         cubic_config.set_min_congestion_window(min_cwnd);
         assert_eq!(cubic_config.min_congestion_window, min_cwnd);
 
-        cubic_config.set_max_datagram_size(max_datagram_size);
-        assert_eq!(cubic_config.max_datagram_size, max_datagram_size);
+        cubic_config.set_segment_size(segment_size);
+        assert_eq!(cubic_config.segment_size, segment_size);
+    }
+
+    #[test]
+    fn a_window_grows_along_a_new_curve_after_the_application_limited_it() {
+        let now = Instant::now();
+        let mut cubic = Cubic::new(CubicConfig::default());
+        let rtt = RttEstimator::new(Duration::from_millis(20));
+        let mut packet = SentPacket {
+            time_sent: now + Duration::from_millis(1),
+            sent_size: SEGMENT_SIZE as usize,
+            ..SentPacket::default()
+        };
+        let mut acknowledge = |cubic: &mut Cubic, milliseconds, app_limited| {
+            let time_acked = now + Duration::from_millis(milliseconds);
+
+            cubic.on_ack(&mut packet, time_acked, app_limited, &rtt, 0);
+
+            cubic.congestion_window()
+        };
+
+        cubic.on_congestion_event(
+            now,
+            &SentPacket {
+                time_sent: now,
+                ..Default::default()
+            },
+            false,
+            0,
+            0,
+        );
+
+        let reduced = cubic.congestion_window();
+        let grown = acknowledge(&mut cubic, 20, false);
+
+        assert!((reduced..reduced + SEGMENT_SIZE / 2).contains(&grown));
+        assert_eq!(acknowledge(&mut cubic, 60_000, true), grown);
+
+        let resumed = acknowledge(&mut cubic, 60_020, false);
+
+        assert!(
+            (grown..grown + SEGMENT_SIZE / 2).contains(&resumed),
+            "a minute without data is no minute of growth"
+        );
+        assert_eq!(
+            acknowledge(&mut cubic, 120_000, false),
+            resumed + SEGMENT_SIZE / 2,
+            "a window never grows by more than half of what was acknowledged"
+        );
     }
 }

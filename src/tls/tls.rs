@@ -23,33 +23,29 @@ use std::time::Instant;
 use log::debug;
 use log::trace;
 use strum::EnumCount;
-use strum::IntoEnumIterator;
 use strum_macros::EnumCount;
 use strum_macros::EnumIter;
 
 use crate::ConnectionId;
 use crate::Error;
 use crate::Result;
-use crate::codec::Decoder;
 use crate::connection::space::PacketNumSpace;
 use crate::connection::timer::Timer;
 use crate::connection::timer::TimerTable;
 use crate::packet::PacketHeader;
 use crate::packet::PacketType;
 
+#[cfg(any(test, feature = "qlog"))]
 pub use boringssl::crypto::Algorithm;
 pub use boringssl::crypto::Open;
 pub use boringssl::crypto::Seal;
-pub use boringssl::crypto::derive_initial_secrets;
 pub use boringssl::tls::AsynchronousCertificateVerifier;
 pub use boringssl::tls::CertCompressionAlgorithm;
 pub use boringssl::tls::CertificateVerification;
 pub use boringssl::tls::CertificateVerifier;
-pub use boringssl::tls::SslCtx;
 pub use boringssl::tls::SslEarlyDataReason;
 pub use boringssl::tls::VerificationNotifier;
 
-#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, EnumIter, EnumCount)]
 pub enum Level {
     Initial,
@@ -98,18 +94,6 @@ impl TlsConfig {
 
     fn new_with_context(mut tls_ctx: boringssl::tls::Context) -> Self {
         tls_ctx.enable_keylog();
-
-        Self {
-            tls_ctx,
-            ech_config_list: Vec::new(),
-        }
-    }
-
-    /// Create a new TlsConfig with SSL_CTX.
-    /// When using raw SSL_CTX, TlsSession::session() and TlsSession::set_keylog() won't take effect.
-    /// The caller is responsible for the memory of SSL_CTX when use this function.
-    pub fn new_with_ssl_ctx(ssl_ctx: *mut boringssl::tls::SslCtx) -> Self {
-        let tls_ctx = boringssl::tls::Context::new_with_ssl_ctx(ssl_ctx);
 
         Self {
             tls_ctx,
@@ -252,11 +236,6 @@ impl TlsConfig {
 
     pub fn set_ech_config_list(&mut self, ech_config_list: &[u8]) {
         self.ech_config_list = ech_config_list.to_vec();
-    }
-
-    /// Get the underlying SSL_CTX.
-    pub(crate) fn ssl_ctx(&mut self) -> *mut boringssl::tls::SslCtx {
-        self.tls_ctx.as_mut_ptr()
     }
 }
 
@@ -522,35 +501,6 @@ impl TlsSession {
         Ok(())
     }
 
-    /// If a key update is allowed to initiate.
-    fn key_update_allowed(&self, enable_multipath: bool, space: &PacketNumSpace) -> Result<bool> {
-        if enable_multipath {
-            // TODO: support key update in multipath scenario.
-            return Ok(false);
-        }
-
-        if let Some(first_pkt_num_sent) = space.first_pkt_num_sent
-            && first_pkt_num_sent <= space.largest_acked_pkt
-        {
-            return Ok(true);
-        }
-
-        Ok(false)
-    }
-
-    /// Initiate a key update.
-    pub fn initiate_key_update(
-        &mut self,
-        space: &mut PacketNumSpace,
-        enable_multipath: bool,
-    ) -> Result<()> {
-        if !self.key_update_allowed(enable_multipath, space)? {
-            return Err(Error::Done);
-        }
-
-        self.update_key(space)
-    }
-
     /// Discard the previous key.
     pub fn discard_prev_key(&mut self) {
         self.prev_key = None;
@@ -601,12 +551,6 @@ impl TlsSession {
         Ok(())
     }
 
-    /// Reset tls session state.
-    pub fn clear(&mut self) -> Result<()> {
-        self.data.certificate_verification = None;
-        self.session.clear()
-    }
-
     /// Get tls error.
     pub fn error(&self) -> Option<&TlsError> {
         match self.data.error {
@@ -648,10 +592,6 @@ impl TlsSession {
         self.session.quic_transport_params()
     }
 
-    pub fn write_level(&self) -> Level {
-        self.session.write_level()
-    }
-
     pub fn alpn_protocol(&self) -> &[u8] {
         self.session.alpn_protocol()
     }
@@ -660,24 +600,8 @@ impl TlsSession {
         self.session.server_name()
     }
 
-    pub fn peer_cert(&self) -> Option<&[u8]> {
-        self.session.peer_cert()
-    }
-
-    pub fn peer_cert_chain(&self) -> Option<Vec<&[u8]>> {
-        self.session.peer_cert_chain()
-    }
-
     pub fn cipher(&self) -> Option<boringssl::crypto::Algorithm> {
         self.session.cipher()
-    }
-
-    pub fn curve(&self) -> Option<String> {
-        self.session.curve()
-    }
-
-    pub fn peer_sign_algor(&self) -> Option<String> {
-        self.session.peer_sign_algor()
     }
 
     pub fn early_data_reason(&self) -> SslEarlyDataReason {

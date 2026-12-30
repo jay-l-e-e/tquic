@@ -13,7 +13,6 @@
 // limitations under the License.
 
 #![allow(dead_code)]
-
 use std::any::Any;
 use std::cmp;
 use std::collections::BTreeMap;
@@ -22,13 +21,10 @@ use std::collections::VecDeque;
 use std::collections::btree_map;
 use std::collections::hash_map;
 use std::ops::Range;
-use std::time;
 use std::time::Instant;
 
 use bytes::Buf;
-use bytes::BufMut;
 use bytes::Bytes;
-use bytes::BytesMut;
 use enumflags2::BitFlags;
 use enumflags2::bitflags;
 use log::*;
@@ -40,7 +36,6 @@ use self::StreamFlags::*;
 use crate::Error;
 use crate::Event;
 use crate::EventQueue;
-use crate::MAX_STREAMS_PER_TYPE;
 use crate::Result;
 use crate::Shutdown;
 use crate::TransportParams;
@@ -59,16 +54,13 @@ const SEND_BUFFER_SIZE: usize = 4096;
 // Receiver stream flow control window default value, 32KB.
 const DEFAULT_STREAM_WINDOW: u64 = 32 * 1024;
 
-// Receiver stream flow control window max value, 6MB.
-pub const MAX_STREAM_WINDOW: u64 = 6 * 1024 * 1024;
-
 // Receiver connection flow control window default value, 48KB.
 // Note that here we set the default value of the connection-level flow control window
 // to be 1.5 times the size of the stream-level flow control window, i.e. 1.5 * 32KB.
 pub const DEFAULT_CONNECTION_WINDOW: u64 = 48 * 1024;
 
-// The maximum size of the receiver connection flow control window.
-pub const MAX_CONNECTION_WINDOW: u64 = 15 * 1024 * 1024;
+// The number of separate ranges at which Chrome gives up on a stream.
+const MAX_RECEIVED_RANGES: usize = 10_000;
 
 const LOGGED_STREAMS_LIMIT: usize = 5;
 
@@ -131,10 +123,6 @@ pub struct StreamMap {
     /// Connection send-side flow control.
     send_capacity: SendCapacity,
 
-    /// The maximum stream receive-side flow control window, it is inherited
-    /// from the connection configuration, and applies to all streams.
-    max_stream_window: u64,
-
     /// Connection received-side flow control capacity almost full,
     /// local endpoint should issue more credit by sending a MAX_DATA
     /// frame to the peer.
@@ -145,6 +133,9 @@ pub struct StreamMap {
 
     /// Stream id for next unidirectional stream.
     next_stream_id_uni: u64,
+
+    /// Whether the peer has announced that it goes away.
+    pub(super) is_peer_going_away: bool,
 
     /// Peer transport parameters.
     peer_transport_params: StreamTransportParams,
@@ -161,25 +152,17 @@ pub struct StreamMap {
 
 impl StreamMap {
     /// Create a new `StreamMap`.
-    pub fn new(
-        max_connection_window: u64,
-        max_stream_window: u64,
-        local_params: StreamTransportParams,
-    ) -> StreamMap {
+    pub fn new(local_params: StreamTransportParams) -> StreamMap {
         StreamMap {
             concurrency_control: ConcurrencyControl::new(
                 local_params.initial_max_streams_bidi,
                 local_params.initial_max_streams_uni,
             ),
 
-            flow_control: flowcontrol::FlowControl::new(
-                local_params.initial_max_data,
-                max_connection_window,
-            ),
+            flow_control: flowcontrol::FlowControl::new(local_params.initial_max_data),
 
             send_capacity: SendCapacity::default(),
 
-            max_stream_window,
             rx_almost_full: false,
 
             next_stream_id_bidi: 0,
@@ -585,6 +568,16 @@ impl StreamMap {
             .is_none_or(|stream| stream.recv.fin_received)
     }
 
+    pub fn stream_fin_behind_start(&self, stream_id: u64) -> bool {
+        self.get(stream_id)
+            .is_some_and(|stream| stream.recv.is_fin_behind_start)
+    }
+
+    pub fn stream_reset_received(&self, stream_id: u64) -> bool {
+        self.get(stream_id)
+            .is_some_and(|stream| stream.recv.error.is_some())
+    }
+
     /// Set user context for a stream.
     pub fn stream_set_context<T: Any + Send + Sync>(
         &mut self,
@@ -682,14 +675,18 @@ impl StreamMap {
                 // role, and try to update the stream count if it is valid.
                 self.concurrency_control.check_concurrency_limits(id)?;
 
+                // Chrome has no use for a bidirectional stream of the server, and lets one pass
+                // only once the server has said that it goes away.
+                // https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.104/net/quic/quic_chromium_client_session.cc
+                if bidi && !local {
+                    return Err(match self.is_peer_going_away {
+                        true => Error::Done,
+                        false => Error::ProtocolViolation,
+                    });
+                }
+
                 // Create a new stream.
-                let mut new_stream = Stream::new(
-                    bidi,
-                    local,
-                    max_tx_data,
-                    max_rx_data,
-                    self.max_stream_window,
-                );
+                let mut new_stream = Stream::new(bidi, local, max_tx_data, max_rx_data);
                 let trace_id = format!("{}-{}", self.trace_id, id);
                 new_stream.set_trace_id(&trace_id);
 
@@ -1241,8 +1238,9 @@ impl StreamMap {
         // RFC9000 19.10. MAX_STREAM_DATA Frames
         // An endpoint that receives a MAX_STREAM_DATA frame for a receive-only stream
         // MUST terminate the connection with error STREAM_STATE_ERROR.
+        // Chrome sends PROTOCOL_VIOLATION.
         if !is_local(stream_id) && !is_bidi(stream_id) {
-            return Err(Error::StreamStateError);
+            return Err(Error::ProtocolViolation);
         }
 
         // Get existing stream or create a new one, but if the stream
@@ -1292,34 +1290,13 @@ impl StreamMap {
         // stream IDs larger than 2^62-1. Receipt of a frame that permits
         // opening of a stream larger than this limit MUST be treated as
         // a connection error of type FRAME_ENCODING_ERROR.
-        if max_streams > MAX_STREAMS_PER_TYPE {
-            return Err(Error::FrameEncodingError);
+        // Chrome counts streams in 32 bits and sends PROTOCOL_VIOLATION.
+        if max_streams > u32::MAX.into() {
+            return Err(Error::ProtocolViolation);
         }
 
         self.concurrency_control
             .update_peer_max_streams(bidi, max_streams);
-
-        Ok(())
-    }
-
-    /// Receive a DATA_BLOCKED frame from the peer.
-    pub fn on_data_blocked_frame_received(&mut self, max_data: u64) {
-        // We will judge whether to send MAX_DATA frame actively according to the received
-        // data, and do not rely on the DATA_BLOCKED frame from the peer.
-    }
-
-    /// Receive a STREAM_DATA_BLOCKED frame from the peer.
-    pub fn on_stream_data_blocked_frame_received(
-        &mut self,
-        stream_id: u64,
-        max_stream_data: u64,
-    ) -> Result<()> {
-        // RFC9000 19.13. STREAM_DATA_BLOCKED Frames
-        // An endpoint that receives a STREAM_DATA_BLOCKED frame for a send-only stream
-        // MUST terminate the connection with error STREAM_STATE_ERROR.
-        if is_local(stream_id) && !is_bidi(stream_id) {
-            return Err(Error::StreamStateError);
-        }
 
         Ok(())
     }
@@ -1330,9 +1307,15 @@ impl StreamMap {
         max_streams: u64,
         bidi: bool,
     ) -> Result<()> {
-        if max_streams > MAX_STREAMS_PER_TYPE {
-            return Err(Error::FrameEncodingError);
+        // Chrome holds the peer to the limit it was given.
+        // https://quiche.googlesource.com/quiche/+/ac027f3065b8dcdf268386040785a5dc759f79a9/quiche/quic/core/quic_stream_id_manager.cc
+        if max_streams > self.max_streams(bidi) {
+            return Err(Error::ProtocolViolation);
         }
+
+        let control = &mut self.concurrency_control;
+        control.is_peer_blocked_uni |=
+            !bidi && control.local_max_streams_uni_next > control.local_max_streams_uni;
 
         Ok(())
     }
@@ -1348,8 +1331,9 @@ impl StreamMap {
         // RFC9000 19.4. RESET_STREAM Frame
         // An endpoint that receives a RESET_STREAM frame for a send-only stream
         // MUST terminate the connection with error STREAM_STATE_ERROR.
+        // Chrome sends PROTOCOL_VIOLATION.
         if !is_bidi(stream_id) && is_local(stream_id) {
-            return Err(Error::StreamStateError);
+            return Err(Error::ProtocolViolation);
         }
 
         // Note: We cannot move this line to after calling get_or_create() because
@@ -1385,9 +1369,10 @@ impl StreamMap {
         // When a stream is reset, all buffered data will be discarded, so consider
         // the received data as consumed, which might trigger a connection-level
         // flow control update.
-        let max_fc_off_delta = final_size.saturating_sub(stream.recv.read_off());
+        let read_off = stream.recv.read_off();
 
         let max_rx_off_delta = stream.recv.reset(error_code, final_size)? as u64;
+        let max_fc_off_delta = stream.recv.recv_off() - read_off;
 
         if max_rx_off_delta > max_rx_data_left {
             return Err(Error::FlowControlError);
@@ -1424,14 +1409,16 @@ impl StreamMap {
         // RFC9000 19.5. STOP_SENDING Frames
         // An endpoint that receives a STOP_SENDING frame for a receive-only
         // stream MUST terminate the connection with error STREAM_STATE_ERROR.
+        // Chrome sends PROTOCOL_VIOLATION.
         if !is_local(stream_id) && !is_bidi(stream_id) {
-            return Err(Error::StreamStateError);
+            return Err(Error::ProtocolViolation);
         }
 
         // Note that the following rule is implemented in get_or_create().
         // Receiving a STOP_SENDING frame for a locally initiated stream that
         // has not yet been created MUST be treated as a connection error of
         // type STREAM_STATE_ERROR.
+        // Chrome sends PROTOCOL_VIOLATION for its control and QPACK streams.
 
         // Get existing stream or create a new one, but if the stream
         // has already been closed and collected, ignore the frame.
@@ -1444,6 +1431,10 @@ impl StreamMap {
 
             Err(e) => return Err(e),
         };
+
+        if !is_bidi(stream_id) {
+            return Err(Error::ProtocolViolation);
+        }
 
         if !stream.send.is_complete() {
             warn!(
@@ -1490,11 +1481,6 @@ impl StreamMap {
         Ok(())
     }
 
-    /// Autotune the connection's receive-side flow control window size.
-    pub fn autotune_window(&mut self, now: time::Instant, srtt: time::Duration) {
-        self.flow_control.autotune_window(now, srtt);
-    }
-
     /// Get the connection's receive-side flow control limit.
     pub fn max_rx_data(&self) -> u64 {
         self.flow_control.max_data()
@@ -1507,14 +1493,8 @@ impl StreamMap {
     }
 
     /// Apply the connection's receive-side new flow control limit.
-    pub fn update_max_rx_data(&mut self, now: Instant) {
-        self.flow_control.update_max_data(now);
-    }
-
-    /// Ensure that the connection flow control window always has some room
-    /// compared to the stream flow control window.
-    pub fn ensure_window_lower_bound(&mut self, min_window: u64) {
-        self.flow_control.ensure_window_lower_bound(min_window);
+    pub fn update_max_rx_data(&mut self) {
+        self.flow_control.update_max_data();
     }
 
     /// Get the connection's receive-side flow control capacity remaining.
@@ -1564,7 +1544,12 @@ impl StreamMap {
         // An endpoint MUST terminate the connection with error STREAM_STATE_ERROR
         // if it receives a STREAM frame for a locally initiated stream that has not
         // yet been created, or for a send-only stream.
+        // Chrome sends PROTOCOL_VIOLATION when the frame also ends its control or a QPACK stream.
         if is_local(stream_id) {
+            if fin && !is_bidi(stream_id) && self.get(stream_id).is_some() {
+                return Err(Error::ProtocolViolation);
+            }
+
             // Recv STREAM frame on a locally initiated uni stream.
             if !is_bidi(stream_id)
             // Recv STREAM frame on a stream that has not yet been created.
@@ -1590,6 +1575,10 @@ impl StreamMap {
             Err(e) => return Err(e),
         };
 
+        if stream.recv.is_settled() {
+            return Ok(());
+        }
+
         let data_max_off = offset + length as u64;
 
         // Check for the connection-level flow control limit.
@@ -1607,6 +1596,7 @@ impl StreamMap {
         // Insert the new data into the stream's receive buffer.
         stream.recv.write(offset, data, fin)?;
         stream.recv.fin_received |= fin;
+        stream.recv.is_fin_behind_start |= fin && (was_readable || stream.recv.read_off > 0);
 
         if !was_readable && stream.is_readable() {
             self.mark_readable(stream_id, true);
@@ -1768,9 +1758,30 @@ impl StreamMap {
         self.streams.len()
     }
 
+    /// Check whether the given parameters of the peer take back a limit that is in use here.
+    pub fn check_limits_reduced(&self, tp: StreamTransportParams) -> bool {
+        let used = &self.peer_transport_params;
+
+        tp.initial_max_data < used.initial_max_data
+            || tp.initial_max_streams_bidi < used.initial_max_streams_bidi
+            || tp.initial_max_streams_uni < used.initial_max_streams_uni
+            || tp.initial_max_stream_data_uni < used.initial_max_stream_data_uni
+            || tp.initial_max_stream_data_bidi_remote < used.initial_max_stream_data_bidi_remote
+                && self.streams.keys().any(|stream_id| is_bidi(*stream_id))
+    }
+
     /// Update the peer transport parameters after receiving them from the peer.
     pub fn update_peer_stream_transport_params(&mut self, tp: StreamTransportParams) {
         self.peer_transport_params = tp;
+
+        // The streams of early data were opened with the limits a session remembered.
+        for stream_id in self.streams.keys().copied().collect::<Vec<_>>() {
+            let max_data = match is_bidi(stream_id) {
+                true => tp.initial_max_stream_data_bidi_remote,
+                false => tp.initial_max_stream_data_uni,
+            };
+            let _ = self.on_max_stream_data_frame_received(stream_id, max_data);
+        }
 
         // Update the peer's max data and local's send capacity for
         // connection-level send-side flow control.
@@ -1858,13 +1869,7 @@ pub struct Stream {
 
 impl Stream {
     /// Create a new stream with the given flow control limits.
-    pub fn new(
-        bidi: bool,
-        local: bool,
-        max_tx_data: u64,
-        max_rx_data: u64,
-        max_window: u64,
-    ) -> Stream {
+    pub fn new(bidi: bool, local: bool, max_tx_data: u64, max_rx_data: u64) -> Stream {
         let flags = match bidi {
             // New bidi stream is always want to read and write.
             true => WantRead | WantWrite,
@@ -1900,7 +1905,7 @@ impl Stream {
             // 3.Above all, we set the default value to true, which is more reasonable
             // and helps ensure fairness in scheduling.
             incremental: true,
-            recv: RecvBuf::new(max_rx_data, max_window),
+            recv: RecvBuf::new(max_rx_data),
             send: SendBuf::new(max_tx_data),
             write_thresh: 1,
             flags,
@@ -2119,6 +2124,9 @@ pub struct RecvBuf {
 
     fin_received: bool,
 
+    /// Whether a FIN arrived behind the start of the stream, in a frame of its own.
+    is_fin_behind_start: bool,
+
     /// Receive-side stream flow controller.
     flow_control: flowcontrol::FlowControl,
 
@@ -2128,9 +2136,9 @@ pub struct RecvBuf {
 
 impl RecvBuf {
     /// Create a new receive-side stream buffer with given flow control limits.
-    fn new(max_data: u64, max_window: u64) -> RecvBuf {
+    fn new(max_data: u64) -> RecvBuf {
         RecvBuf {
-            flow_control: flowcontrol::FlowControl::new(max_data, max_window),
+            flow_control: flowcontrol::FlowControl::new(max_data),
             ..RecvBuf::default()
         }
     }
@@ -2148,30 +2156,30 @@ impl RecvBuf {
         }
 
         // 2. Validate the legality of final size constraints
-        if let Some(fin_off) = self.fin_off {
-            // A receiver SHOULD treat receipt of data at or beyond the final size as an
-            // error of type FINAL_SIZE_ERROR.
-            if buf.max_off() > fin_off {
-                return Err(Error::FinalSizeError);
-            }
-
-            // Once a final size for a stream is known, it cannot change. If a STREAM
-            // frame is received indicating a change in the final size for the stream,
-            // an endpoint SHOULD respond with an error of type FINAL_SIZE_ERROR.
-            if buf.fin() && fin_off != buf.max_off() {
-                return Err(Error::FinalSizeError);
-            }
-        }
-
-        // An endpoint received a STREAM frame containing a final size that was lower than
-        // the size of stream data that was already received.
-        if buf.fin() && buf.max_off() < self.recv_off {
-            return Err(Error::FinalSizeError);
+        // A receiver SHOULD treat receipt of data at or beyond the final size as an
+        // error of type FINAL_SIZE_ERROR.
+        // Chrome sends PROTOCOL_VIOLATION.
+        if self.fin_off.is_some_and(|fin_off| buf.max_off() > fin_off) {
+            return Err(Error::ProtocolViolation);
         }
 
         // 3. Check if the stream's receive-side is finished
         if self.is_fin() {
             return Ok(());
+        }
+
+        // Once a final size for a stream is known, it cannot change. If a STREAM
+        // frame is received indicating a change in the final size for the stream,
+        // an endpoint SHOULD respond with an error of type FINAL_SIZE_ERROR.
+        // The same holds for a final size that was lower than the size of stream data
+        // that was already received.
+        // Chrome sends INTERNAL_ERROR as long as it reads the stream.
+        // https://quiche.googlesource.com/quiche/+/ac027f3065b8dcdf268386040785a5dc759f79a9/quiche/quic/core/quic_stream_sequencer.cc
+        if buf.fin() && buf.max_off() < self.fin_off.unwrap_or(self.recv_off) {
+            return Err(match self.shutdown {
+                true => Error::FinalSizeError,
+                false => Error::InternalError,
+            });
         }
 
         // If the buffer with a FIN flag, then set the final size of the stream
@@ -2256,7 +2264,27 @@ impl RecvBuf {
             }
         }
 
+        // Chrome gives up on a stream that arrives in too many pieces.
+        // https://quiche.googlesource.com/quiche/+/ac027f3065b8dcdf268386040785a5dc759f79a9/quiche/quic/core/quic_stream_sequencer_buffer.cc
+        if self.data.len() + 1 >= MAX_RECEIVED_RANGES
+            && self.count_received_ranges() >= MAX_RECEIVED_RANGES
+        {
+            return Err(Error::ProtocolViolation);
+        }
+
         Ok(())
+    }
+
+    /// Count the ranges of the stream received so far, all that was read is one of them.
+    fn count_received_ranges(&self) -> usize {
+        let mut end = self.read_off;
+        let unread = self.data.values().filter(|buf| {
+            let is_apart = buf.off() == 0 || buf.off() > end;
+            end = buf.max_off();
+            is_apart
+        });
+
+        usize::from(self.read_off > 0) + unread.count()
     }
 
     /// Read data from the receive buffer, and write them into the given output buffer.
@@ -2332,28 +2360,30 @@ impl RecvBuf {
     /// FIN will be written to the recv buffer to notify the application that it
     /// has been reset by its peer.
     pub fn reset(&mut self, error_code: u64, final_size: u64) -> Result<usize> {
+        // Duplicate RESET_STREAM frame.
+        if self.is_settled() {
+            return Ok(0);
+        }
+
         // Once a final size for a stream is known, it cannot change. If a RESET_STREAM
         // frame is received indicating a change in the final size for the stream,
         // an endpoint SHOULD respond with an error of type FINAL_SIZE_ERROR.
-        if let Some(fin_off) = self.fin_off
-            && fin_off != final_size
-        {
-            return Err(Error::FinalSizeError);
+        // Chrome sends PROTOCOL_VIOLATION.
+        if self.fin_off.is_some_and(|fin_off| fin_off != final_size) {
+            return Err(Error::ProtocolViolation);
         }
 
         // An endpoint received a RESET_STREAM frame containing a final size that was
         // lower than the size of stream data that was already received.
-        if final_size < self.recv_off {
+        // Chrome looks at this only for a stream it has closed itself.
+        // https://quiche.googlesource.com/quiche/+/ac027f3065b8dcdf268386040785a5dc759f79a9/quiche/quic/core/quic_stream.cc
+        if self.shutdown && final_size < self.recv_off {
             return Err(Error::FinalSizeError);
         }
+        let final_size = final_size.max(self.recv_off);
 
         // Align the consumption of connection flow control in bytes
         let max_rx_off_delta = final_size - self.recv_off;
-
-        // Duplicate RESET_STREAM frame.
-        if self.error.is_some() {
-            return Ok(max_rx_off_delta as usize);
-        }
 
         self.error = Some(error_code);
 
@@ -2396,8 +2426,8 @@ impl RecvBuf {
     }
 
     /// Apply the new local flow control limit.
-    pub fn update_max_data(&mut self, now: time::Instant) {
-        self.flow_control.update_max_data(now);
+    pub fn update_max_data(&mut self) {
+        self.flow_control.update_max_data();
     }
 
     /// Get the next max_data limit, which will be sent to peer in MAX_STREAM_DATA frame.
@@ -2408,16 +2438,6 @@ impl RecvBuf {
     /// Get the local current flow control limit.
     fn max_data(&self) -> u64 {
         self.flow_control.max_data()
-    }
-
-    /// Get the local current flow control window.
-    pub fn window(&self) -> u64 {
-        self.flow_control.window()
-    }
-
-    /// Autotune the local flow control window size.
-    pub fn autotune_window(&mut self, now: time::Instant, srtt: time::Duration) {
-        self.flow_control.autotune_window(now, srtt);
     }
 
     /// Get the lowest data offset that has yet to be read by the application.
@@ -2456,6 +2476,12 @@ impl RecvBuf {
 
     fn is_closed(&self) -> bool {
         self.is_complete() || self.shutdown
+    }
+
+    /// Whether Chrome ignores all that still arrives, as the peer reset the stream or
+    /// ended one that was given up here.
+    fn is_settled(&self) -> bool {
+        self.error.is_some() || self.shutdown && self.fin_off.is_some()
     }
 }
 
@@ -2832,6 +2858,14 @@ impl SendBuf {
         }
     }
 
+    /// Queue all data that is sent and not acknowledged to the retransmission
+    /// range set.
+    pub fn retransmit_all(&mut self) {
+        let start = self.ack_off();
+
+        self.retransmit(start, (self.unsent_off - start) as usize);
+    }
+
     /// Queue a range of sent but unacknowledged data(deemed lost) to the retranmission
     /// range set.
     pub fn retransmit(&mut self, off: u64, len: usize) {
@@ -3185,6 +3219,9 @@ struct ConcurrencyControl {
     /// The next MAX_STREAMS(type 0x13) limit for unidirectional streams
     local_max_streams_uni_next: u64,
 
+    /// Whether the peer still waits at a limit for unidirectional streams that was raised here.
+    is_peer_blocked_uni: bool,
+
     /// The total number of bidirectional streams opened by the local endpoint.
     local_opened_streams_bidi: u64,
 
@@ -3280,6 +3317,7 @@ impl ConcurrencyControl {
             let ids = self.local_max_streams_uni..self.local_max_streams_uni_next;
             self.insert_avail_id(ids, false, false);
             self.local_max_streams_uni = self.local_max_streams_uni_next;
+            self.is_peer_blocked_uni = false;
         }
     }
 
@@ -3312,8 +3350,9 @@ impl ConcurrencyControl {
 
             false => {
                 self.local_max_streams_uni_next != self.local_max_streams_uni
-                    && self.local_max_streams_uni_next - self.local_max_streams_uni
-                        > self.local_max_streams_uni - self.peer_opened_streams_uni
+                    && (self.is_peer_blocked_uni
+                        || self.local_max_streams_uni_next - self.local_max_streams_uni
+                            > self.local_max_streams_uni - self.peer_opened_streams_uni)
             }
         }
     }
@@ -3355,6 +3394,7 @@ impl ConcurrencyControl {
         // Endpoints MUST NOT exceed the limit set by their peer. An endpoint that
         // receives a frame with a stream ID exceeding the limit it has sent MUST
         // treat this as a connection error of type STREAM_LIMIT_ERROR.
+        // Chrome sends PROTOCOL_VIOLATION.
         match (is_local(id), is_bidi(id)) {
             (true, true) => {
                 let n = std::cmp::max(self.local_opened_streams_bidi, stream_sequence);
@@ -3388,7 +3428,7 @@ impl ConcurrencyControl {
                 let n = std::cmp::max(self.peer_opened_streams_bidi, stream_sequence);
 
                 if n > self.local_max_streams_bidi {
-                    return Err(Error::StreamLimitError);
+                    return Err(Error::ProtocolViolation);
                 }
 
                 self.peer_opened_streams_bidi = cmp::max(self.peer_opened_streams_bidi, n);
@@ -3398,7 +3438,7 @@ impl ConcurrencyControl {
                 let n = std::cmp::max(self.peer_opened_streams_uni, stream_sequence);
 
                 if n > self.local_max_streams_uni {
-                    return Err(Error::StreamLimitError);
+                    return Err(Error::ProtocolViolation);
                 }
 
                 self.peer_opened_streams_uni = cmp::max(self.peer_opened_streams_uni, n);
@@ -3522,6 +3562,7 @@ struct StreamPriorityQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn a_tail_read_ahead_of_the_unsent_data_leaves_the_data_before_it_to_be_sent_next() {
@@ -3552,7 +3593,7 @@ mod tests {
             initial_max_streams_bidi: TEST_STREAM_LIMIT,
             initial_max_streams_uni: TEST_STREAM_LIMIT,
         };
-        let mut streams = StreamMap::new(TEST_STREAM_LIMIT, TEST_STREAM_LIMIT, limits);
+        let mut streams = StreamMap::new(limits);
         streams.update_peer_stream_transport_params(limits);
         streams
     }
@@ -3609,7 +3650,7 @@ mod tests {
         }
 
         assert_eq!(
-            streams.describe(created + time::Duration::from_millis(1_500)),
+            streams.describe(created + Duration::from_millis(1_500)),
             "num_active_streams: 5, num_pending_streams: 1, num_outgoing_draining_streams: 1 {0:1500ms;4,0,1,1;10,0}{4:1500ms;2,1,0,1;4,1}{8:1500ms;2,1,0,1;4,1}{12:1500ms;0,0,0,0;0,0}{16:1500ms;0,0,0,0;0,0}",
             "QuicSession::GetStreamsInfoForLogging counts the active streams (neither draining, static nor zombie), the pending ones and the outgoing draining ones, then logs up to five non-static streams of stream_map_, zombies included and pending ones not, as {{id:creation delay;stream_bytes_written,fin_sent,HasBufferedData,fin_buffered;stream_bytes_read with duplicates,fin_received}}"
         );

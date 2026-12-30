@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::any::Any;
-use std::cmp;
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::net::IpAddr;
@@ -26,23 +25,18 @@ use slab::Slab;
 
 use super::pmtu::Dplpmtud;
 use super::recovery::Recovery;
-use super::timer;
 use crate::FourTuple;
 use crate::PathStats;
 use crate::RecoveryConfig;
 use crate::Result;
-use crate::TIMER_GRANULARITY;
 use crate::connection::SpaceId;
 use crate::error::Error;
-use crate::multipath_scheduler::MultipathScheduler;
 
 pub(crate) const INITIAL_CHAL_TIMEOUT: u64 = 25;
 
 pub(crate) const MAX_PROBING_TIMEOUTS: usize = 8;
 
 pub(crate) const MAX_PATH_CHALS_RECV: usize = 8;
-
-pub(crate) const MIN_PATH_PROBE_SIZE: usize = 64;
 
 /// A network path on which QUIC packets can be sent.
 pub struct Path {
@@ -91,9 +85,6 @@ pub struct Path {
 
     /// Whether the peer has verified our address.
     pub(super) peer_verified_local_address: bool,
-
-    /// Total bytes the server can send before the client's address is verified.
-    pub(super) anti_ampl_limit: usize,
 
     /// The current pmtu probing state of the path.
     pub(super) dplpmtud: Dplpmtud,
@@ -148,7 +139,6 @@ impl Path {
             max_challenge_size: 0,
             verified_peer_address: false,
             peer_verified_local_address: false,
-            anti_ampl_limit: 0,
             dplpmtud,
             need_send_ping: false,
             trace_id: trace_id.to_string(),
@@ -403,15 +393,12 @@ pub(crate) struct PathMap {
     /// `Path` identifier.
     addrs: BTreeMap<(SocketAddr, SocketAddr), usize>,
 
-    /// The anti-amplification factor.
-    pub(crate) anti_ampl_factor: usize,
-
     /// Whether the multipath extension is successfully negotiated.
     is_multipath: bool,
 }
 
 impl PathMap {
-    pub fn new(mut initial_path: Path, max_paths: usize, anti_ampl_factor: usize) -> Self {
+    pub fn new(mut initial_path: Path, max_paths: usize) -> Self {
         // As it is the first path, it is active by default.
         initial_path.active = true;
         let local_addr = initial_path.local_addr;
@@ -431,7 +418,6 @@ impl PathMap {
             paths,
             max_paths,
             addrs,
-            anti_ampl_factor,
             is_multipath: false,
         }
     }

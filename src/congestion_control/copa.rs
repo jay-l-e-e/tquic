@@ -32,7 +32,6 @@ use super::CongestionStats;
 use super::minmax::MinMax;
 use crate::RecoveryConfig;
 use crate::connection::rtt::RttEstimator;
-use crate::connection::space::RateSamplePacketState;
 use crate::connection::space::SentPacket;
 
 /// Delta: determines how much to weigh delay compared to throughput.

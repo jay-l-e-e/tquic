@@ -15,7 +15,6 @@
 #![allow(unused_variables)]
 
 use core::str::FromStr;
-use std::any::Any;
 use std::fmt;
 use std::time::Instant;
 
@@ -38,8 +37,12 @@ pub use dummy::DummyConfig;
 pub use hystart_plus_plus::HystartPlusPlus;
 pub use pacing::Pacer;
 
+/// The size of the segments in which Chrome counts its congestion window,
+/// whatever the size of its datagrams.
+/// See <https://quiche.googlesource.com/quiche/+/ac027f3065b8dcdf268386040785a5dc759f79a9/quiche/quic/core/quic_constants.h>
+pub const SEGMENT_SIZE: u64 = 1460;
+
 /// Available congestion control algorithms.
-#[repr(C)]
 #[derive(Eq, PartialEq, Debug, Clone, Copy, Default)]
 pub enum CongestionControlAlgorithm {
     /// CUBIC uses a cubic function instead of a linear window increase function
@@ -205,7 +208,6 @@ mod tests {
     use super::*;
     use crate::Config;
     use crate::Result;
-    use std::time;
 
     #[test]
     fn congestion_control_name() {

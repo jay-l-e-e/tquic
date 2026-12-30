@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::cmp;
-use std::time;
 
 /// The size of UDP payloads over IPv4 (1500-20-8)
 const MAX_PACKET_SIZE_IPV4: usize = 1472;
@@ -49,9 +48,6 @@ pub(super) struct Dplpmtud {
 
     /// It corresponds to the maximum datagram size.
     max_pmtu: usize,
-
-    /// Whether it is an IPv6 path.
-    is_ipv6: bool,
 }
 
 impl Dplpmtud {
@@ -69,7 +65,6 @@ impl Dplpmtud {
             current_size: crate::DEFAULT_SEND_UDP_PAYLOAD_SIZE,
             probe_size: None,
             max_pmtu,
-            is_ipv6,
             ..Self::default()
         }
     }

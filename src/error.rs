@@ -16,7 +16,6 @@
 
 use crate::frame::Frame;
 
-use strum::IntoEnumIterator;
 use strum_macros::EnumIter;
 
 /// QUIC transport error.
@@ -161,7 +160,7 @@ impl Error {
     /// See RFC 9000 Section 22.5
     pub(crate) fn to_wire(&self) -> u64 {
         match *self {
-            Error::NoError => 0x0,
+            Error::NoError | Error::Done => 0x0,
             Error::InternalError => 0x1,
             Error::ConnectionRefused => 0x2,
             Error::FlowControlError => 0x3,
@@ -180,46 +179,7 @@ impl Error {
             Error::NoViablePath => 0x10,
             Error::CryptoError(v) => v as u64,
             Error::MultipathProtocolViolation => 0x1001d76d3ded42f3,
-            _ => 0x0,
-        }
-    }
-
-    /// Return the error number using by the C caller.
-    pub(crate) fn to_errno(&self) -> libc::ssize_t {
-        match self {
-            Error::NoError => 0,
-            Error::InternalError => -1,
-            Error::ConnectionRefused => -2,
-            Error::FlowControlError => -3,
-            Error::StreamLimitError => -4,
-            Error::StreamStateError => -5,
-            Error::FinalSizeError => -6,
-            Error::FrameEncodingError => -7,
-            Error::TransportParameterError => -8,
-            Error::ConnectionIdLimitError => -9,
-            Error::ProtocolViolation => -10,
-            Error::InvalidToken => -11,
-            Error::ApplicationError => -12,
-            Error::CryptoBufferExceeded => -13,
-            Error::KeyUpdateError => -14,
-            Error::AeadLimitReached => -15,
-            Error::NoViablePath => -16,
-            Error::CryptoError(_) => -17,
-            Error::MultipathProtocolViolation => -18,
-            Error::Done => -100,
-            Error::BufferTooShort => -101,
-            Error::UnknownVersion => -102,
-            Error::InvalidPacket => -103,
-            Error::InvalidState(_) => -104,
-            Error::InvalidOperation(_) => -105,
-            Error::InvalidConfig(_) => -106,
-            Error::ExpiredToken => -107,
-            Error::CryptoFail => -108,
-            Error::TlsFail(_) => -109,
-            Error::StreamStopped(_) => -110,
-            Error::StreamReset(_) => -111,
-            Error::IoError(_) => -112,
-            Error::MessageTooBig => -113,
+            _ => 0x1,
         }
     }
 }
@@ -274,39 +234,14 @@ impl std::fmt::Debug for ConnectionError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Error::IoError;
+    use strum::IntoEnumIterator;
 
     #[test]
     fn error_to_wire() {
-        let mut found_internal_err = false;
         for err in Error::iter() {
-            if err == Error::NoError {
-                assert!(err.to_wire() == 0);
-                continue;
-            }
-            if err == Error::Done {
-                found_internal_err = true;
-            }
-            if found_internal_err {
-                assert_eq!(err.to_wire(), 0);
-                continue;
-            }
-            if let Error::CryptoError(_) = err {
-                assert_eq!(err.to_wire(), 0);
-            } else {
-                assert!(err.to_wire() > 0);
-            }
-        }
-    }
+            let is_failure = !matches!(err, Error::NoError | Error::Done | Error::CryptoError(_));
 
-    #[test]
-    fn error_to_errno() {
-        for err in Error::iter() {
-            if err == Error::NoError {
-                assert_eq!(err.to_errno(), 0);
-            } else {
-                assert!(err.to_errno() < 0);
-            }
+            assert_eq!(err.to_wire() > 0, is_failure, "{err:?}");
         }
     }
 

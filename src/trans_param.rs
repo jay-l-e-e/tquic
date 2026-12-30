@@ -13,12 +13,13 @@
 // limitations under the License.
 
 use std::collections::HashSet;
-use std::net::Ipv4Addr;
-use std::net::Ipv6Addr;
 use std::net::SocketAddrV4;
 use std::net::SocketAddrV6;
+#[cfg(test)]
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use crate::ConnectionId;
+use crate::MAX_CID_LEN;
 use crate::MAX_STREAMS_PER_TYPE;
 use crate::Result;
 use crate::codec;
@@ -29,6 +30,7 @@ use crate::error::Error;
 use crate::qlog;
 #[cfg(feature = "qlog")]
 use crate::qlog::events::EventData;
+#[cfg(feature = "qlog")]
 use crate::tls;
 use crate::token::ResetToken;
 use rand::RngCore;
@@ -36,6 +38,20 @@ use rand::RngCore;
 const GREASE_VALUE_LENGTH_LIMIT: u32 = 16;
 
 const GOOGLE_CONNECTION_OPTION_TAG_LENGTH: usize = 4;
+
+// The preferred address and the padding to discard are all that Chrome takes more than once.
+// https://quiche.googlesource.com/quiche/+/ac027f3065b8dcdf268386040785a5dc759f79a9/quiche/quic/core/crypto/transport_parameters.cc
+const REPEATABLE_IDS: [u64; 2] = [0x000d, 0x173e];
+
+/// Take a whole parameter as a connection ID, unless it is longer than one can be.
+fn read_connection_id(val: &mut &[u8]) -> Result<ConnectionId> {
+    let bytes = std::mem::take(val);
+
+    match bytes.len() <= MAX_CID_LEN {
+        true => Ok(ConnectionId::new(bytes)),
+        false => Err(Error::TransportParameterError),
+    }
+}
 
 fn generate_grease_tp() -> (u64, Vec<u8>) {
     // Known parameter IDs to avoid colliding with
@@ -203,20 +219,20 @@ impl TransportParams {
         let len = buf.len();
         let mut tp = TransportParams::default();
         let mut found_params = HashSet::new();
+        let mut min_ack_delay = 0;
 
         while !buf.is_empty() {
             let id = buf.read_varint()?;
-            if found_params.contains(&id) {
+            if !found_params.insert(id) && !REPEATABLE_IDS.contains(&id) {
                 return Err(Error::TransportParameterError);
             }
-            found_params.insert(id);
 
             let val = buf.read_with_varint_length()?;
             let mut val = val.as_slice();
             match id {
                 0x0000 => {
                     // This transport parameter is only sent by a server.
-                    tp.original_destination_connection_id = Some(ConnectionId::new(val));
+                    tp.original_destination_connection_id = Some(read_connection_id(&mut val)?);
                 }
 
                 0x0001 => {
@@ -259,19 +275,12 @@ impl TransportParams {
                 }
 
                 0x0008 => {
-                    let max = val.read_varint()?;
-                    if max > MAX_STREAMS_PER_TYPE {
-                        return Err(Error::TransportParameterError);
-                    }
-                    tp.initial_max_streams_bidi = max;
+                    // RFC 9000 forbids values above 2^60, Chrome lowers them to what it can use.
+                    tp.initial_max_streams_bidi = val.read_varint()?.min(MAX_STREAMS_PER_TYPE);
                 }
 
                 0x0009 => {
-                    let max = val.read_varint()?;
-                    if max > MAX_STREAMS_PER_TYPE {
-                        return Err(Error::TransportParameterError);
-                    }
-                    tp.initial_max_streams_uni = max;
+                    tp.initial_max_streams_uni = val.read_varint()?.min(MAX_STREAMS_PER_TYPE);
                 }
 
                 0x000a => {
@@ -298,7 +307,9 @@ impl TransportParams {
 
                 0x000d => {
                     // This transport parameter is only sent by a server.
-                    tp.preferred_address = Some(PreferredAddress::from_bytes(val)?.0);
+                    let (address, length) = PreferredAddress::from_bytes(val)?;
+                    val.skip(length)?;
+                    tp.preferred_address = Some(address);
                 }
 
                 0x000e => {
@@ -312,20 +323,22 @@ impl TransportParams {
                 }
 
                 0x000f => {
-                    tp.initial_source_connection_id = Some(ConnectionId::new(val));
+                    tp.initial_source_connection_id = Some(read_connection_id(&mut val)?);
                 }
 
                 0x00010 => {
                     // This transport parameter is only sent by a server.
-                    tp.retry_source_connection_id = Some(ConnectionId::new(val));
+                    tp.retry_source_connection_id = Some(read_connection_id(&mut val)?);
                 }
 
                 0x0f739bbc1b666d05 => {
                     tp.enable_multipath = true;
+                    val = &[];
                 }
 
                 0xbaad => {
                     tp.disable_encryption = true;
+                    val = &[];
                 }
 
                 0x0020 => {
@@ -355,9 +368,9 @@ impl TransportParams {
                 }
 
                 0x4752 => {
-                    tp.google_quic_version = Some(u32::from_be_bytes(
-                        val.read(4)?.try_into().map_err(|_| Error::BufferTooShort)?,
-                    ));
+                    // Chrome no longer knows this parameter, so its length is free.
+                    tp.google_quic_version = val.read_u32().ok();
+                    val = &[];
                 }
 
                 0x3127 => {
@@ -382,9 +395,27 @@ impl TransportParams {
                     tp.google_connection_options = Some(tags);
                 }
 
+                // min_ack_delay in microseconds
+                0xff04de1b => min_ack_delay = val.read_varint()?,
+
+                // Flags without a value: reliable_stream_reset and scone_supported.
+                0x17f7586d2cb571 | 0x219e => (),
+
+                // Only a client sends these: google_handshake_message and debugging_sni.
+                0x26ab | 0x219bbcd0 => return Err(Error::TransportParameterError),
+
                 // Ignore unknown parameters.
-                _ => (),
+                _ => val = &[],
             }
+
+            // Chrome wants every parameter it knows to end with its value.
+            if !val.is_empty() {
+                return Err(Error::TransportParameterError);
+            }
+        }
+
+        if min_ack_delay.div_ceil(1000) > tp.max_ack_delay {
+            return Err(Error::TransportParameterError);
         }
 
         Ok((tp, len - buf.len()))
@@ -394,12 +425,11 @@ impl TransportParams {
     pub(crate) fn encode(tp: &TransportParams, mut buf: &mut [u8]) -> Result<usize> {
         let total = buf.len();
 
-        // Build parameter ID list and shuffle order to mimic browser behavior.
+        // The parameters a client sends, in a random order as Chrome sends them.
         const GREASE_SENTINEL: u64 = u64::MAX;
         let mut ids = vec![
             0x0000,             // original_destination_connection_id
             0x0001,             // max_idle_timeout
-            0x0002,             // stateless_reset_token
             0x0003,             // max_udp_payload_size
             0x0004,             // initial_max_data
             0x0005,             // initial_max_stream_data_bidi_local
@@ -408,9 +438,7 @@ impl TransportParams {
             0x0008,             // initial_max_streams_bidi
             0x0009,             // initial_max_streams_uni
             0x000c,             // disable_active_migration
-            0x000d,             // preferred_address
             0x000f,             // initial_source_connection_id (always include)
-            0x0010,             // retry_source_connection_id
             0x0011,             // version_information (12 bytes in our defaults)
             0x0020,             // max_datagram_frame_size
             0x4752,             // google_quic_version
@@ -421,12 +449,6 @@ impl TransportParams {
             0x3128,
         ];
 
-        // Shuffle order, but probabilistically omit some optional params to keep size small.
-        // Drop preferred_address, stateless_reset_token, retry_source_connection_id by default.
-        ids.retain(|id| !matches!(
-            *id,
-            0x0002 /* stateless_reset_token */ | 0x000d /* preferred_address */ | 0x0010 /* retry_scid */
-        ));
         for i in (1..ids.len()).rev() {
             let j = (rand::rng().next_u32() as usize) % (i + 1);
             ids.swap(i, j);
@@ -455,13 +477,6 @@ impl TransportParams {
                     buf.write_varint(0x0001)?;
                     buf.write_varint(codec::encode_varint_len(tp.max_idle_timeout) as u64)?;
                     buf.write_varint(tp.max_idle_timeout)?;
-                }
-            }
-            0x0002 => {
-                if let Some(token) = tp.stateless_reset_token {
-                    buf.write_varint(0x0002)?;
-                    buf.write_varint(16)?;
-                    buf.write(&token.to_be_bytes())?;
                 }
             }
             0x0003 => {
@@ -519,25 +534,10 @@ impl TransportParams {
                     buf.write_varint(tp.initial_max_streams_uni)?;
                 }
             }
-            0x000a => {
-                if tp.ack_delay_exponent != 0 {
-                    buf.write_varint(0x000a)?;
-                    buf.write_varint(codec::encode_varint_len(tp.ack_delay_exponent) as u64)?;
-                    buf.write_varint(tp.ack_delay_exponent)?;
-                }
-            }
             0x000c => {
                 if tp.disable_active_migration {
                     buf.write_varint(0x000c)?;
                     buf.write_varint(0)?;
-                }
-            }
-            0x000d => {
-                if let Some(ref preferred_address) = tp.preferred_address {
-                    buf.write_varint(0x000d)?;
-                    buf.write_varint(preferred_address.wire_len() as u64)?;
-                    let wlen = preferred_address.to_bytes(buf)?;
-                    buf = &mut buf[wlen..];
                 }
             }
             0x000f => {
@@ -548,13 +548,6 @@ impl TransportParams {
                     buf.write(scid)?;
                 } else {
                     buf.write_varint(0)?;
-                }
-            }
-            0x0010 => {
-                if let Some(rcid) = &tp.retry_source_connection_id {
-                    buf.write_varint(0x0010)?;
-                    buf.write_varint(rcid.len() as u64)?;
-                    buf.write(rcid)?;
                 }
             }
             0x0011 => {
@@ -730,10 +723,12 @@ pub struct PreferredAddress {
 }
 
 impl PreferredAddress {
+    #[cfg(test)]
     pub fn wire_len(&self) -> usize {
         4 + 2 + 16 + 2 + 1 + self.connection_id.len() + 16
     }
 
+    #[cfg(test)]
     pub fn to_bytes(&self, mut buf: &mut [u8]) -> Result<usize> {
         let len = buf.len();
         if let Some(addr) = self.ipv4_address {
@@ -766,7 +761,7 @@ impl PreferredAddress {
         let ipv6_addr = buf.read_ipv6_addr()?;
         let ipv6_port = buf.read_u16()?;
         let cid_len = buf.read_u8()?;
-        let cid = buf.read(cid_len as usize)?;
+        let cid = read_connection_id(&mut buf.read(cid_len as usize)?.as_slice())?;
         let token = buf.read(crate::RESET_TOKEN_LEN)?;
 
         Ok((
@@ -781,7 +776,7 @@ impl PreferredAddress {
                 } else {
                     Some(SocketAddrV6::new(ipv6_addr, ipv6_port, 0, 0))
                 },
-                connection_id: ConnectionId::new(&cid),
+                connection_id: cid,
                 stateless_reset_token: ResetToken::new(&token)?,
             },
             len - buf.len(),

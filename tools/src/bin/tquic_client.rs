@@ -526,7 +526,6 @@ impl Worker {
         config.set_max_handshake_timeout(option.handshake_timeout);
         config.set_max_idle_timeout(option.idle_timeout);
         config.set_initial_rtt(option.initial_rtt);
-        config.set_max_concurrent_conns(option.max_concurrent_conns);
         config.set_initial_max_streams_bidi(option.max_concurrent_requests);
         config.set_cid_len(option.cid_len);
         config.set_send_batch_size(option.send_batch_size);

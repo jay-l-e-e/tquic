@@ -18,9 +18,14 @@ use crate::ConnectionId;
 use crate::Result;
 use crate::error::Error;
 use crate::frame::Frame;
+use crate::ranges::RangeSet;
 use crate::token::ResetToken;
 
 const MAX_CIDS_COUNT: u64 = 16;
+
+/// The most gaps that Chrome lets a server leave in its sequence numbers.
+// https://quiche.googlesource.com/quiche/+/ac027f3065b8dcdf268386040785a5dc759f79a9/quiche/quic/core/quic_connection_id_manager.cc
+const MAX_SEQUENCE_NUMBER_RANGES: usize = 20;
 
 /// Connection Id and related metadata.
 #[derive(Default)]
@@ -161,6 +166,9 @@ pub struct ConnectionIdMgr {
     /// Largest "Retire Prior To" advertised by the peer.
     largest_peer_retire_prior_to: u64,
 
+    /// Sequence numbers of all destination connection IDs the peer has issued.
+    seen_dcid_seqs: RangeSet,
+
     /// Retired Destination Connection IDs that should be announced to the peer.
     dcids_to_retire: VecDeque<u64>,
 }
@@ -184,7 +192,7 @@ impl ConnectionIdMgr {
             },
         );
 
-        let dcids = ConnectionIdDeque::new(dcid_limit * 2 - 1);
+        let dcids = ConnectionIdDeque::new(dcid_limit);
 
         ConnectionIdMgr {
             scids,
@@ -193,6 +201,7 @@ impl ConnectionIdMgr {
             scid_limit,
             zero_length_scid: initial_scid.is_empty(),
             next_scid_seq: 1,
+            seen_dcid_seqs: RangeSet::new(MAX_SEQUENCE_NUMBER_RANGES + 1),
             ..Default::default()
         }
     }
@@ -206,6 +215,7 @@ impl ConnectionIdMgr {
     ) {
         self.zero_length_dcid = cid.is_empty();
 
+        self.seen_dcid_seqs.add_elem(0);
         self.dcids.clear();
         let _ = self.dcids.insert(ConnectionIdItem {
             // always success
@@ -263,6 +273,7 @@ impl ConnectionIdMgr {
     }
 
     /// Return the number of unused Source CIDs
+    #[cfg(test)]
     pub fn unused_scids(&self) -> usize {
         self.scids
             .iter()
@@ -271,6 +282,7 @@ impl ConnectionIdMgr {
     }
 
     /// Return the number of unused Destination CIDs
+    #[cfg(test)]
     pub fn unused_dcids(&self) -> usize {
         if self.zero_length_dcid {
             return 0;
@@ -361,25 +373,30 @@ impl ConnectionIdMgr {
 
         let mut retired_path_ids = Vec::new();
 
+        // The value in the Retire Prior To field MUST be less than or equal to
+        // the value in the Sequence Number field. Receiving a value in the
+        // Retire Prior To field that is greater than that in the Sequence
+        // Number field MUST be treated as a connection error. RFC 9000 Section
+        // 19.15 names FRAME_ENCODING_ERROR, Chrome sends PROTOCOL_VIOLATION.
+        if retire_prior_to > seq {
+            return Err(Error::ProtocolViolation);
+        }
+
         // If an endpoint receives a NEW_CONNECTION_ID frame that repeats a
         // previously issued connection ID with a different Stateless Reset
         // Token field value or a different Sequence Number field value, or if
         // a sequence number is used for different connection IDs, the endpoint
         // MAY treat that receipt as a connection error of type
         // PROTOCOL_VIOLATION. (RFC 9000 Section 19.15)
-        if let Some(e) = self.dcids.iter().find(|e| e.cid == cid || e.seq == seq) {
-            if e.cid != cid || e.seq != seq || e.reset_token != Some(reset_token) {
-                return Err(Error::ProtocolViolation);
-            }
+        // Chrome ignores whatever comes with a sequence number it has seen.
+        // https://quiche.googlesource.com/quiche/+/ac027f3065b8dcdf268386040785a5dc759f79a9/quiche/quic/core/quic_connection_id_manager.cc
+        if self.seen_dcid_seqs.contains(seq) {
             return Ok(retired_path_ids);
         }
-
-        // The value in the Retire Prior To field MUST be less than or equal to
-        // the value in the Sequence Number field. Receiving a value in the
-        // Retire Prior To field that is greater than that in the Sequence
-        // Number field MUST be treated as a connection error of type
-        // FRAME_ENCODING_ERROR. (RFC 9000 Section 19.15)
-        if retire_prior_to > seq {
+        self.seen_dcid_seqs.add_elem(seq);
+        if self.dcids.iter().any(|e| e.cid == cid)
+            || self.seen_dcid_seqs.len() > MAX_SEQUENCE_NUMBER_RANGES
+        {
             return Err(Error::ProtocolViolation);
         }
 
@@ -798,16 +815,11 @@ mod tests {
         // CID with a different sequence number
         assert_eq!(cids.add_dcid(dcid0, 1, 0, 0), Err(Error::ProtocolViolation));
 
-        // Fake receiving of NEW_CONNECTION_ID that repeats a previously issued
-        // CID with a different reset token
-        assert_eq!(cids.add_dcid(dcid0, 0, 1, 0), Err(Error::ProtocolViolation));
-
-        // Fake receiving of NEW_CONNECTION_ID that carrys a new issued CID with
-        // a duplicated sequence number
-        assert_eq!(
-            cids.add_dcid(ConnectionId::random(), 0, 1, 0),
-            Err(Error::ProtocolViolation)
-        );
+        // Fake receiving of NEW_CONNECTION_ID that carrys a duplicated sequence
+        // number, with a different reset token or a different CID
+        assert!(cids.add_dcid(dcid0, 0, 1, 0).is_ok());
+        assert!(cids.add_dcid(ConnectionId::random(), 0, 1, 0).is_ok());
+        assert_eq!(cids.dcids.len(), 1);
 
         // Fake receiving of NEW_CONNECTION_ID that carrys a new issued CID with
         // an invalid Retire Prior To field

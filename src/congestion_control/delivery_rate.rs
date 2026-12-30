@@ -21,8 +21,7 @@
 use std::time::Duration;
 use std::time::Instant;
 
-use crate::connection::space::AckedPacket;
-use crate::connection::space::{RateSamplePacketState, SentPacket};
+use crate::connection::space::SentPacket;
 
 /// Rate sample output.
 ///

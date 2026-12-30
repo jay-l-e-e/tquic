@@ -40,6 +40,7 @@ pub trait Encoder {
     fn write_u32(&mut self, n: u32) -> Result<usize>;
 
     /// Write an unsigned 64 bit integer to self in the big-endian byte order.
+    #[cfg(test)]
     fn write_u64(&mut self, n: u64) -> Result<usize>;
 
     /// Write an unsigned 64 bit integer to self in QUIC variable length integer encoding.
@@ -53,9 +54,11 @@ pub trait Encoder {
     fn write(&mut self, src: &[u8]) -> Result<usize>;
 
     /// Write an IPv4Addr to self in the big-endian byte order.
+    #[cfg(test)]
     fn write_ipv4_addr(&mut self, addr: &Ipv4Addr) -> Result<usize>;
 
     /// Write an IPv6Addr to self in the big-endian byte order.
+    #[cfg(test)]
     fn write_ipv6_addr(&mut self, addr: &Ipv6Addr) -> Result<usize>;
 }
 
@@ -132,6 +135,7 @@ impl Encoder for &mut [u8] {
         Ok(4)
     }
 
+    #[cfg(test)]
     fn write_u64(&mut self, n: u64) -> Result<usize> {
         if self.remaining_mut() < 8 {
             return Err(Error::BufferTooShort);
@@ -177,6 +181,7 @@ impl Encoder for &mut [u8] {
         Ok(src.len())
     }
 
+    #[cfg(test)]
     fn write_ipv4_addr(&mut self, addr: &Ipv4Addr) -> Result<usize> {
         if self.remaining_mut() < 4 {
             return Err(Error::BufferTooShort);
@@ -185,6 +190,7 @@ impl Encoder for &mut [u8] {
         Ok(4)
     }
 
+    #[cfg(test)]
     fn write_ipv6_addr(&mut self, addr: &Ipv6Addr) -> Result<usize> {
         if self.remaining_mut() < 16 {
             return Err(Error::BufferTooShort);
@@ -338,8 +344,6 @@ pub fn encode_varint_len(n: u64) -> usize {
 mod tests {
     use super::*;
     use crate::Result;
-    use std::net::SocketAddrV4;
-    use std::net::SocketAddrV6;
 
     #[test]
     fn codec_uint() -> Result<()> {

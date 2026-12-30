@@ -27,7 +27,6 @@ extern crate rand;
 
 use std::time::{Duration, Instant};
 
-use log::*;
 use rand::Rng;
 
 use super::delivery_rate::DeliveryRateEstimator;
@@ -35,7 +34,7 @@ use super::minmax::MinMax;
 use super::{CongestionController, CongestionStats};
 use crate::RecoveryConfig;
 use crate::connection::rtt::RttEstimator;
-use crate::connection::space::{RateSamplePacketState, SentPacket};
+use crate::connection::space::SentPacket;
 
 /// BBR configurable parameters.
 #[derive(Debug)]

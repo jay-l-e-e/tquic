@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -12,7 +12,7 @@ use serde_json::Value;
 use url::Url;
 
 use crate::PacketSendHandler;
-use crate::h3::connection::{Http3Connection, Http3Priority};
+use crate::h3::connection::{Http3Connection, Http3Priority, read_head_status};
 use crate::h3::{Header, Http3Config, Http3Error, Http3Event, NameValue};
 use crate::socket::EcnSocket;
 use crate::{
@@ -117,7 +117,6 @@ pub struct ClientProtocolOptions {
     pub certificate_compression: Vec<CertCompressionAlgorithm>,
     pub disable_stateless_reset: bool,
     pub congestion_control: CongestionControlAlgorithm,
-    pub max_concurrent_conns: Option<u32>,
     pub max_concurrent_requests: Option<u64>,
     pub alpn: Option<Vec<String>>,
     pub initial_max_streams_bidi: Option<u64>,
@@ -155,7 +154,6 @@ impl Default for ClientProtocolOptions {
             certificate_compression: vec![CertCompressionAlgorithm::Brotli],
             disable_stateless_reset: false,
             congestion_control: CongestionControlAlgorithm::Cubic,
-            max_concurrent_conns: Some(1),
             max_concurrent_requests: Some(100),
             alpn: Some(vec!["h3".to_string()]),
             initial_max_streams_bidi: None,
@@ -296,6 +294,7 @@ struct Exchange {
     is_oversized: bool,
     is_head_taken: bool,
     can_send_early_data: bool,
+    refused_stream_limit: Option<u64>,
 }
 
 impl Exchange {
@@ -327,14 +326,13 @@ impl Exchange {
     }
 
     fn receive_headers(&mut self, headers: Vec<Header>) {
-        match read_status(&headers) {
+        match read_head_status(&headers) {
             Some(EARLY_HINTS_STATUS) => self.early_hints.push(headers),
-            Some(status) if INFORMATIONAL_STATUSES.contains(&status) => {}
-            _ if self.response_status.is_some() => {}
-            status => {
-                self.response_status = status;
+            Some(status) if !INFORMATIONAL_STATUSES.contains(&status) => {
+                self.response_status = Some(status);
                 self.response_headers = headers;
             }
+            _ => {}
         }
     }
 
@@ -385,6 +383,7 @@ impl Exchange {
             is_oversized: false,
             is_head_taken: false,
             can_send_early_data,
+            refused_stream_limit: None,
         }
     }
 
@@ -508,9 +507,11 @@ impl InternalState {
 
                 Ok(written) => exchange.pending_body = Some(body.slice(written..)),
 
-                Err(Http3Error::NoError) => exchange.pending_body = Some(body),
+                Err(Http3Error::NoError) => {
+                    exchange.pending_body = Some(body).filter(|body| !body.is_empty());
+                }
 
-                Err(Http3Error::Done) => {
+                Err(Http3Error::Done | Http3Error::StreamBlocked) => {
                     exchange.pending_body = Some(body);
 
                     return;
@@ -540,6 +541,18 @@ impl InternalState {
 
         if let Some(http3) = http3.as_mut() {
             let _ = http3.stream_cancel(connection, stream_id);
+        }
+    }
+
+    fn release_stream(&mut self, connection: &mut Connection, exchange_id: u64) {
+        let Some(exchange) = self.exchanges.get_mut(&exchange_id) else {
+            return;
+        };
+
+        if exchange.pending_body.take().is_some() {
+            self.cancel_stream(connection, exchange_id);
+        } else {
+            exchange.stream_id = None;
         }
     }
 
@@ -684,10 +697,6 @@ impl Client {
 
         if let Some(value) = protocol_options.send_udp_payload_size {
             config.set_send_udp_payload_size(value);
-        }
-
-        if let Some(value) = protocol_options.max_concurrent_conns {
-            config.set_max_concurrent_conns(value);
         }
 
         if let Some(value) = protocol_options.max_concurrent_requests {
@@ -931,13 +940,19 @@ impl Client {
         self.endpoint
             .with_connection_mut(connection_index, |connection| {
                 let mut state = state_handle.borrow_mut();
-                let has_body = {
+                let can_send_body = {
                     let InternalState {
                         http3, exchanges, ..
                     } = &mut *state;
                     let Some(exchange) = exchanges.get_mut(&exchange_id) else {
                         return;
                     };
+                    let stream_limit = Some(connection.peer_max_bidi_streams());
+
+                    if exchange.refused_stream_limit == stream_limit {
+                        return;
+                    }
+
                     let Some((uri, request)) = exchange.plan.take() else {
                         return;
                     };
@@ -952,6 +967,7 @@ impl Client {
 
                         Err(Http3Error::TransportError(crate::Error::StreamLimitError)) => {
                             exchange.plan = Some((uri, request));
+                            exchange.refused_stream_limit = stream_limit;
 
                             return;
                         }
@@ -975,13 +991,18 @@ impl Client {
                         .as_ref()
                         .is_some_and(|body_bytes| !body_bytes.is_empty());
 
-                    if let Err(err) = http3.send_headers(connection, stream_id, &headers, !has_body)
-                    {
-                        http3.stream_cancel(connection, stream_id).ok();
-                        exchange.fail(format!("failed to send headers: {err:?}"));
+                    let is_head_blocked =
+                        match http3.send_headers(connection, stream_id, &headers, !has_body) {
+                            Ok(()) => false,
+                            Err(Http3Error::StreamBlocked) => true,
 
-                        return;
-                    }
+                            Err(err) => {
+                                http3.stream_cancel(connection, stream_id).ok();
+                                exchange.fail(format!("failed to send headers: {err:?}"));
+
+                                return;
+                            }
+                        };
 
                     exchange.stream_id = Some(stream_id);
                     exchange.is_request_sent = true;
@@ -990,14 +1011,15 @@ impl Client {
                         exchange.resendable_plan = Some((uri.clone(), request.clone()));
                     }
 
-                    if has_body {
-                        exchange.pending_body = request.body.map(Bytes::from);
+                    if has_body || is_head_blocked {
+                        exchange.pending_body =
+                            Some(request.body.map(Bytes::from).unwrap_or_default());
                     }
 
-                    has_body
+                    has_body && !is_head_blocked
                 };
 
-                if has_body {
+                if can_send_body {
                     state.flush_pending_body(connection, exchange_id);
                 }
             })?;
@@ -1402,6 +1424,8 @@ impl TransportHandler for ClientHandler {
             return;
         };
 
+        let _ = connection.stream_want_write(stream_id, false);
+
         if let Err(error) = http3.flush_qpack_streams(connection) {
             state.fail_open_exchanges(&format!("failed to send QPACK instructions: {error:?}"));
         }
@@ -1480,14 +1504,24 @@ impl TransportHandler for ClientHandler {
                         continue;
                     };
 
-                    exchange.stream_id = None;
-
+                    // Chrome closes the connection over an answer that ends before its final head.
+                    // https://quiche.googlesource.com/quiche/+/ac027f3065b8dcdf268386040785a5dc759f79a9/quiche/quic/core/http/quic_spdy_stream.cc
                     if exchange.response_status.is_none() {
-                        exchange
-                            .fail("the stream ended before a response status arrived".to_string());
+                        let reason = "the stream ended before a response status arrived";
+
+                        state_mut.fail_open_exchanges(reason);
+                        let _ = connection.close(
+                            true,
+                            Http3Error::FrameUnexpected.to_wire(),
+                            reason.as_bytes(),
+                        );
+
+                        return;
                     }
 
                     exchange.is_finished = true;
+
+                    state_mut.release_stream(connection, exchange_id);
                 }
 
                 Ok((stream_id, Http3Event::Reset(code))) => {
@@ -1499,9 +1533,9 @@ impl TransportHandler for ClientHandler {
                         continue;
                     };
 
-                    exchange.stream_id = None;
                     exchange.is_rejected = code == Http3Error::RequestRejected.to_wire();
                     exchange.fail(format!("stream reset with code {code:#x}"));
+                    state_mut.release_stream(connection, exchange_id);
                 }
 
                 Ok((goaway_id, Http3Event::GoAway)) => {
@@ -1509,6 +1543,8 @@ impl TransportHandler for ClientHandler {
 
                     state_mut.is_connection_draining = true;
 
+                    // Chrome leaves the stream without a RESET_STREAM frame.
+                    // https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.104/net/quic/quic_chromium_client_stream.cc
                     for exchange in state_mut.exchanges.values_mut().filter(|exchange| {
                         !exchange.is_finished
                             && exchange
@@ -1516,12 +1552,11 @@ impl TransportHandler for ClientHandler {
                                 .is_none_or(|stream_id| stream_id >= goaway_id)
                     }) {
                         exchange.stream_id = None;
+                        exchange.pending_body = None;
                         exchange.is_unprocessed = true;
                         exchange.fail(format!("the server goes away below stream {goaway_id}"));
                     }
                 }
-
-                Ok((_, Http3Event::PriorityUpdate)) => {}
 
                 Err(Http3Error::Done) => return,
 
@@ -1629,14 +1664,6 @@ where
     }
 
     header_list
-}
-
-fn read_status(headers: &[Header]) -> Option<u16> {
-    headers
-        .iter()
-        .find(|header| header.name().eq_ignore_ascii_case(b":status"))
-        .and_then(|header| std::str::from_utf8(header.value()).ok())
-        .and_then(|status| status.parse().ok())
 }
 
 fn build_response_headers(headers: &[Header]) -> Value {
@@ -2217,13 +2244,16 @@ mod tests {
 #[cfg(test)]
 mod loopback_tests {
     use super::*;
+    use crate::codec::Decoder;
     use crate::h3::frame::{HEADERS_FRAME_TYPE, Http3Frame};
     use crate::h3::qpack::{QpackDecoder, QpackEncoder};
     use crate::h3::stream::{
         HTTP3_CONTROL_STREAM_TYPE, QPACK_DECODER_STREAM_TYPE, QPACK_ENCODER_STREAM_TYPE,
     };
+    use crate::trans_param::TransportParams;
     use bytes::Buf;
     use std::io::Write;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     const DYNAMIC_TABLE_CAPACITY: u64 = 4096;
@@ -2243,6 +2273,13 @@ mod loopback_tests {
     const ANSWER_BEFORE_BODY: &[u8] = b"too large";
     const PAYLOAD_TOO_LARGE_STATUS: u16 = 413;
     const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+    const RECEIVE_DEADLINE: Duration = Duration::from_secs(5);
+    const HELD_PATH: &str = "/held";
+    const HELD_ANSWER_DELAY: Duration = Duration::from_millis(100);
+    const SMALL_CONNECTION_WINDOW: u32 = 16 * 1024;
+    const LARGE_BODY_LENGTH: usize = 200_000;
+    const IDLE_OBSERVATION: Duration = Duration::from_millis(200);
+    const IDLE_WAKE_LIMIT: usize = 40;
     const LOCAL_CLOSE_ERROR_CODE: u64 = 0xa;
     const LOCAL_CLOSE_REASON: &str = "protocol violation";
 
@@ -2267,8 +2304,15 @@ mod loopback_tests {
         GoesAwayAfterAccepting,
     }
 
-    fn serve_with_early_data<F: Future<Output = ()> + Send + 'static>(
-        stream_window: u32,
+    #[derive(Clone, Copy, Debug)]
+    enum UploadEnd {
+        Answer(&'static str),
+        Reset,
+        GoAway,
+    }
+
+    fn serve_with_transport<F: Future<Output = ()> + Send + 'static>(
+        transport: quinn::TransportConfig,
         max_early_data_size: u32,
         serve_endpoint: impl FnOnce(quinn::Endpoint) -> F,
     ) -> Loopback {
@@ -2298,9 +2342,7 @@ mod loopback_tests {
         let mut server = quinn::ServerConfig::with_crypto(Arc::new(
             quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap(),
         ));
-        let mut transport = quinn::TransportConfig::default();
 
-        transport.stream_receive_window(quinn::VarInt::from_u32(stream_window));
         server.transport_config(Arc::new(transport));
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -2323,6 +2365,18 @@ mod loopback_tests {
             roots,
             _runtime: runtime,
         }
+    }
+
+    fn serve_with_early_data<F: Future<Output = ()> + Send + 'static>(
+        stream_window: u32,
+        max_early_data_size: u32,
+        serve_endpoint: impl FnOnce(quinn::Endpoint) -> F,
+    ) -> Loopback {
+        let mut transport = quinn::TransportConfig::default();
+
+        transport.stream_receive_window(stream_window.into());
+
+        serve_with_transport(transport, max_early_data_size, serve_endpoint)
     }
 
     fn serve<F: Future<Output = ()> + Send + 'static>(
@@ -2364,6 +2418,8 @@ mod loopback_tests {
         }
 
         match request.uri().path() {
+            HELD_PATH => tokio::time::sleep(HELD_ANSWER_DELAY).await,
+
             "/reset" => {
                 stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
 
@@ -2608,11 +2664,7 @@ mod loopback_tests {
         stream_id: u64,
         section: &[u8],
     ) -> Option<(Vec<Header>, u64, Vec<u8>)> {
-        let required_insert_count = decoder
-            .lock()
-            .unwrap()
-            .read_required_insert_count(section)
-            .ok()?;
+        let required_insert_count = decoder.lock().unwrap().decode_prefix(section).ok()?.0;
 
         for _ in 0..DYNAMIC_TABLE_WAIT_ROUNDS {
             if decoder.lock().unwrap().inserted_count() >= required_insert_count {
@@ -2735,7 +2787,7 @@ mod loopback_tests {
     ) -> (Loopback, Arc<Mutex<DynamicTableRecord>>) {
         let record = Arc::new(Mutex::new(DynamicTableRecord::default()));
         let served_record = record.clone();
-        let loopback = serve(stream_window, move |endpoint| {
+        let loopback = serve_with_early_data(stream_window, QUIC_EARLY_DATA_SIZE, |endpoint| {
             serve_dynamic_table_connections(endpoint, served_record)
         });
 
@@ -2745,6 +2797,7 @@ mod loopback_tests {
     async fn answer_before_typing_the_encoder_stream(
         connection: quinn::Connection,
         is_section_blocking: Arc<AtomicBool>,
+        is_reset: bool,
     ) {
         let mut settings = vec![HTTP3_CONTROL_STREAM_TYPE as u8];
         settings.extend(encode_frame(Http3Frame::Settings {
@@ -2798,9 +2851,20 @@ mod loopback_tests {
         {
             return;
         }
-        let _ = send.finish();
+
+        if !is_reset {
+            let _ = send.finish();
+        }
 
         tokio::time::sleep(LAZY_ENCODER_STREAM_DELAY).await;
+
+        if is_reset {
+            let _ = send.reset(0u32.into());
+
+            connection.closed().await;
+
+            return;
+        }
 
         let Ok(mut encoder_stream) = connection.open_uni().await else {
             return;
@@ -2814,7 +2878,7 @@ mod loopback_tests {
         connection.closed().await;
     }
 
-    fn serve_lazy_encoder_stream_loopback() -> (Loopback, Arc<AtomicBool>) {
+    fn serve_lazy_encoder_stream_loopback(is_reset: bool) -> (Loopback, Arc<AtomicBool>) {
         let is_section_blocking = Arc::new(AtomicBool::new(false));
         let served_flag = is_section_blocking.clone();
         let loopback = serve(1 << 20, move |endpoint| async move {
@@ -2823,7 +2887,8 @@ mod loopback_tests {
 
                 tokio::spawn(async move {
                     if let Ok(connection) = incoming.await {
-                        answer_before_typing_the_encoder_stream(connection, served_flag).await;
+                        answer_before_typing_the_encoder_stream(connection, served_flag, is_reset)
+                            .await;
                     }
                 });
             }
@@ -3743,6 +3808,320 @@ mod loopback_tests {
         );
     }
 
+    fn encode_head(fields: &[(&str, &str)]) -> Vec<u8> {
+        let fields: Vec<Header> = fields
+            .iter()
+            .map(|(name, value)| Header::new(name.as_bytes(), value.as_bytes()))
+            .collect();
+        let field_section = QpackEncoder::new().encode(0, &fields).unwrap();
+
+        encode_frame(Http3Frame::Headers { field_section })
+    }
+
+    fn serve_frames(
+        settings: Http3Frame,
+        answer: Vec<u8>,
+    ) -> (Loopback, std::sync::mpsc::Receiver<quinn::ConnectionError>) {
+        let (closings, closed) = std::sync::mpsc::channel();
+        let serve_connection = async move |incoming: quinn::Incoming| {
+            let connection = incoming.await?;
+            let mut control = connection.open_uni().await?;
+            let mut frames = vec![HTTP3_CONTROL_STREAM_TYPE as u8];
+
+            frames.extend(encode_frame(settings));
+            let _ = control.write_all(&frames).await;
+
+            while let Ok((mut send, mut receive)) = connection.accept_bi().await {
+                read_headers_frame(&mut receive).await;
+                let _ = send.write_all(&answer).await;
+                let _ = send.finish();
+            }
+
+            Err::<(), _>(connection.closed().await)
+        };
+        let serve_endpoint = move |endpoint: quinn::Endpoint| async move {
+            while let Some(incoming) = endpoint.accept().await {
+                let serve_connection = serve_connection.clone();
+                let closings = closings.clone();
+
+                tokio::spawn(async move {
+                    if let Err(closing) = serve_connection(incoming).await {
+                        let _ = closings.send(closing);
+                    }
+                });
+            }
+        };
+
+        let mut transport = quinn::TransportConfig::default();
+
+        transport.receive_window((1u32 << 20).into());
+
+        (
+            serve_with_transport(transport, QUIC_EARLY_DATA_SIZE, serve_endpoint),
+            closed,
+        )
+    }
+
+    fn read_close_code(closing: quinn::ConnectionError) -> Option<(bool, u64)> {
+        match closing {
+            quinn::ConnectionError::ApplicationClosed(close) => {
+                Some((true, close.error_code.into_inner()))
+            }
+            quinn::ConnectionError::ConnectionClosed(close) => {
+                Some((false, close.error_code.into()))
+            }
+            _ => None,
+        }
+    }
+
+    fn build_settings(max_field_section_size: Option<u64>) -> Http3Frame {
+        Http3Frame::Settings {
+            max_field_section_size,
+            qpack_max_table_capacity: None,
+            qpack_blocked_streams: None,
+            connect_protocol_enabled: None,
+            raw: None,
+        }
+    }
+
+    #[test]
+    fn an_answer_that_ends_before_its_final_head_closes_the_connection_as_an_unexpected_frame() {
+        for answer in [vec![], encode_head(&[(":status", "103")])] {
+            let (loopback, closed) = serve_frames(build_settings(None), answer);
+            let mut client = build_trusting_client(&loopback);
+            let outcome = request_loopback(&mut client, &loopback, "/", None);
+            let close = read_close_code(closed.recv_timeout(RECEIVE_DEADLINE).unwrap());
+
+            assert_eq!(
+                (outcome.is_err(), client.check_usable(), close),
+                (
+                    true,
+                    false,
+                    Some((true, Http3Error::FrameUnexpected.to_wire()))
+                ),
+                "QuicSpdyStream::OnDataAvailable closes the connection with QUIC_HTTP_INVALID_FRAME_SEQUENCE_ON_SPDY_STREAM when the FIN comes before the final head"
+            );
+        }
+    }
+
+    /// Change what a session remembers of the server that issued it.
+    fn alter_session(
+        mut session: &[u8],
+        alter: fn(&mut TransportParams),
+        settings: &[(u64, u64)],
+    ) -> Vec<u8> {
+        let mut read_part = || {
+            let length = session.read_u64().unwrap() as usize;
+
+            session.read(length).unwrap()
+        };
+        let ticket = read_part();
+        let (mut parameters, _) = TransportParams::decode(&read_part()).unwrap();
+        let mut bytes = vec![0; 1024];
+
+        alter(&mut parameters);
+
+        let length = TransportParams::encode(&parameters, &mut bytes).unwrap();
+
+        [
+            &(ticket.len() as u64).to_be_bytes()[..],
+            &ticket,
+            &(length as u64).to_be_bytes(),
+            &bytes[..length],
+            &settings
+                .iter()
+                .flat_map(|(id, value)| [id.to_be_bytes(), value.to_be_bytes()].concat())
+                .collect::<Vec<u8>>(),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn a_server_that_changes_what_early_data_was_sent_with_closes_the_connection_as_in_chrome() {
+        const FIELD_SECTION: u64 = 0x6;
+        const TABLE: u64 = 0x1;
+        const BLOCKED: u64 = 0x7;
+        const ERROR_OF_CLIENT: Option<(bool, u64)> = Some((false, 0x1));
+        const LIMITS_REDUCED: Option<(bool, u64)> = Some((false, 0xa));
+        const SETTINGS_CHANGED: Option<(bool, u64)> = Some((true, 0x109));
+
+        let keep: fn(&mut TransportParams) = |_| ();
+        let sent = Http3Frame::Settings {
+            max_field_section_size: Some(1000),
+            qpack_max_table_capacity: Some(100),
+            qpack_blocked_streams: Some(10),
+            connect_protocol_enabled: None,
+            raw: None,
+        };
+        let omitted = build_settings(None);
+        let cases: [(&str, &Http3Frame, fn(&mut TransportParams), _, _, _); 13] = [
+            (
+                "nothing",
+                &sent,
+                keep,
+                [(FIELD_SECTION, 1000), (TABLE, 100), (BLOCKED, 10)].to_vec(),
+                None,
+                None,
+            ),
+            (
+                "settings that grow",
+                &sent,
+                keep,
+                vec![(FIELD_SECTION, 999), (BLOCKED, 9)],
+                None,
+                None,
+            ),
+            (
+                "the connection window",
+                &sent,
+                |parameters| parameters.initial_max_data += 1,
+                vec![],
+                LIMITS_REDUCED,
+                ERROR_OF_CLIENT,
+            ),
+            (
+                "the number of requests",
+                &sent,
+                |parameters| parameters.initial_max_streams_bidi += 1,
+                vec![],
+                LIMITS_REDUCED,
+                ERROR_OF_CLIENT,
+            ),
+            (
+                "the number of unidirectional streams",
+                &sent,
+                |parameters| parameters.initial_max_streams_uni += 1,
+                vec![],
+                LIMITS_REDUCED,
+                ERROR_OF_CLIENT,
+            ),
+            (
+                "the window of a request",
+                &sent,
+                |parameters| parameters.initial_max_stream_data_bidi_remote += 1,
+                vec![],
+                LIMITS_REDUCED,
+                ERROR_OF_CLIENT,
+            ),
+            (
+                "the window of a unidirectional stream",
+                &sent,
+                |parameters| parameters.initial_max_stream_data_uni += 1,
+                vec![],
+                LIMITS_REDUCED,
+                ERROR_OF_CLIENT,
+            ),
+            (
+                "a lower limit of fields",
+                &sent,
+                keep,
+                vec![(FIELD_SECTION, 1001)],
+                SETTINGS_CHANGED,
+                ERROR_OF_CLIENT,
+            ),
+            (
+                "fewer blocked streams",
+                &sent,
+                keep,
+                vec![(BLOCKED, 11)],
+                SETTINGS_CHANGED,
+                ERROR_OF_CLIENT,
+            ),
+            (
+                "a smaller table",
+                &sent,
+                keep,
+                vec![(TABLE, 101)],
+                SETTINGS_CHANGED,
+                ERROR_OF_CLIENT,
+            ),
+            (
+                "a larger table",
+                &sent,
+                keep,
+                vec![(TABLE, 99)],
+                SETTINGS_CHANGED,
+                ERROR_OF_CLIENT,
+            ),
+            (
+                "a table that is not named again",
+                &omitted,
+                keep,
+                vec![(TABLE, 100)],
+                SETTINGS_CHANGED,
+                None,
+            ),
+            (
+                "blocked streams that are not named again",
+                &omitted,
+                keep,
+                vec![(BLOCKED, 10)],
+                SETTINGS_CHANGED,
+                None,
+            ),
+        ];
+
+        for (name, settings, alter, remembered, accepted, rejected) in cases {
+            for (is_accepted, close) in [(true, accepted), (false, rejected)] {
+                let serve = || serve_frames(settings.clone(), encode_head(&[(":status", "200")]));
+                let (issuer, _) = serve();
+                let (other, closed) = serve();
+                let session = match is_accepted {
+                    true => take_sessions_from(&other),
+                    false => take_sessions_from(&issuer),
+                }
+                .pop()
+                .unwrap();
+                let mut client = build_trusting_client(&other);
+
+                client.set_resumption(Some(alter_session(&session, alter, &remembered)), None);
+
+                let outcomes = [(); 2].map(|()| {
+                    request_loopback(&mut client, &other, "/", None)
+                        .map(|answer| answer.status)
+                        .ok()
+                });
+                let was_accepted = check_early_data_accepted(&mut client);
+
+                if close.is_none() {
+                    assert_eq!(
+                        (outcomes, was_accepted, client.check_usable()),
+                        ([Some(200); 2], is_accepted, true),
+                        "{name}"
+                    );
+
+                    continue;
+                }
+
+                let closing = closed.recv_timeout(RECEIVE_DEADLINE).unwrap();
+
+                assert_eq!(
+                    read_close_code(closing),
+                    close,
+                    "{name}, accepted {is_accepted}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_request_above_the_field_section_limit_of_the_server_is_sent_all_the_same() {
+        let (loopback, _) =
+            serve_frames(build_settings(Some(1)), encode_head(&[(":status", "200")]));
+        let mut client = build_trusting_client(&loopback);
+        let statuses = [(); 2].map(|()| {
+            request_loopback(&mut client, &loopback, "/", None)
+                .map(|response| response.status)
+                .ok()
+        });
+
+        assert_eq!(
+            (statuses, client.check_usable()),
+            ([Some(200); 2], true),
+            "Chrome keeps SETTINGS_MAX_FIELD_SECTION_SIZE of the server only to compare it with the one it remembered for 0-RTT"
+        );
+    }
+
     #[test]
     fn a_closed_connection_sends_its_transport_error_and_reason_once() {
         let (closings, closed) = std::sync::mpsc::channel();
@@ -3977,6 +4356,26 @@ mod loopback_tests {
     }
 
     #[test]
+    fn a_request_in_0_rtt_uses_the_dynamic_table_its_session_remembers() {
+        let (loopback, record) = serve_dynamic_table_loopback(1 << 20);
+        let mut issued = build_trusting_client(&loopback);
+        let mut client = build_trusting_client(&loopback);
+
+        request_probe(&mut issued, &loopback, None);
+        client.set_resumption(issued.take_received_sessions().pop(), None);
+
+        let body = request_probe(&mut client, &loopback, None);
+        let record = record.lock().unwrap();
+
+        assert_eq!(body, PROBE_HEADER_VALUE.as_bytes());
+        assert!(
+            check_early_data_accepted(&mut client) && record.sections[1].1 > 0,
+            "TlsClientHandshaker::PrepareZeroRttConfig applies the SETTINGS stored with the ticket before the first request, got {:?}",
+            record.sections
+        );
+    }
+
+    #[test]
     fn fields_larger_than_the_window_of_the_encoder_stream_arrive_whole() {
         let (loopback, record) = serve_dynamic_table_loopback(SMALL_STREAM_WINDOW);
         let mut client = build_trusting_client(&loopback);
@@ -3996,7 +4395,7 @@ mod loopback_tests {
 
     #[test]
     fn a_body_less_answer_waiting_for_inserts_from_an_encoder_stream_typed_after_it_arrives() {
-        let (loopback, is_section_blocking) = serve_lazy_encoder_stream_loopback();
+        let (loopback, is_section_blocking) = serve_lazy_encoder_stream_loopback(false);
         let mut client = build_trusting_client(&loopback);
 
         let response = request_loopback(&mut client, &loopback, "/", None).unwrap();
@@ -4007,6 +4406,22 @@ mod loopback_tests {
         );
         assert_eq!(response.status, 204);
         assert_eq!(response.headers[PROBE_HEADER_NAME], PROBE_HEADER_VALUE);
+    }
+
+    #[test]
+    fn a_stream_reset_while_its_head_waits_for_inserts_is_a_failure_of_the_request() {
+        let (loopback, is_section_blocking) = serve_lazy_encoder_stream_loopback(true);
+        let mut client = build_trusting_client(&loopback);
+        let request = start_get(&mut client, &loopback);
+        let start = Instant::now();
+        let status = drive_exchange(&mut client, request);
+
+        assert!(is_section_blocking.load(Ordering::SeqCst));
+        assert_eq!(status, None);
+        assert!(
+            start.elapsed() < VERIFICATION_DEADLINE,
+            "the reset is read although the head still waits, as QuicSpdyStream::OnStreamReset drops it"
+        );
     }
 
     #[test]
@@ -4583,6 +4998,242 @@ mod loopback_tests {
             ),
             (200, "200000".to_string()),
             "a request body is written as far as the flow control credit of its stream reaches, and the rest follows as the peer grants more; left where the first write stopped, the stream never ends and the server waits for a body its content length announced"
+        );
+    }
+
+    fn serve_unread_upload(end: UploadEnd) -> (Loopback, std::sync::mpsc::Receiver<Option<u64>>) {
+        let (resets, reset) = std::sync::mpsc::channel();
+        let loopback = serve(SMALL_CONNECTION_WINDOW, move |endpoint| async move {
+            if let Some(incoming) = endpoint.accept().await
+                && let Ok(connection) = incoming.await
+                && let Ok((mut send, mut receive)) = connection.accept_bi().await
+                && read_headers_frame(&mut receive).await.is_some()
+                && let Ok(mut control) = connection.open_uni().await
+            {
+                match end {
+                    UploadEnd::Answer(status) => {
+                        let _ = send.write_all(&encode_head(&[(":status", status)])).await;
+                        let _ = send.finish();
+                    }
+
+                    UploadEnd::Reset => {
+                        let _ = send.reset(0u32.into());
+                    }
+
+                    UploadEnd::GoAway => {
+                        let mut frames = vec![HTTP3_CONTROL_STREAM_TYPE as u8];
+
+                        frames.extend(encode_frame(build_settings(None)));
+                        frames.extend(encode_frame(Http3Frame::GoAway { id: 0 }));
+                        let _ = control.write_all(&frames).await;
+                    }
+                }
+
+                let received = receive.received_reset().await.ok().flatten();
+                let _ = resets.send(received.map(u64::from));
+
+                connection.closed().await;
+            }
+        });
+
+        (loopback, reset)
+    }
+
+    #[test]
+    fn an_upload_that_ends_before_its_body_was_sent_resets_its_stream() {
+        let cancelled = Http3Error::RequestCancelled;
+        let refused = Http3Error::GeneralProtocolError;
+
+        for (end, error, answered) in [
+            (
+                UploadEnd::Answer("413"),
+                cancelled.clone(),
+                Some(PAYLOAD_TOO_LARGE_STATUS),
+            ),
+            (UploadEnd::Answer("abc"), refused.clone(), None),
+            (UploadEnd::Answer("101"), refused, None),
+            (UploadEnd::Reset, cancelled, None),
+        ] {
+            let (loopback, reset) = serve_unread_upload(end);
+            let mut client = build_trusting_client(&loopback);
+            let url =
+                Url::parse(&format!("https://127.0.0.1:{}/", loopback.address.port())).unwrap();
+            let options: RequestOptions<String, String> = RequestOptions {
+                method: HttpMethod::Post,
+                headers: None,
+                body: Some(vec![b'a'; LARGE_BODY_LENGTH]),
+            };
+
+            client.open(&url, loopback.address).unwrap();
+
+            let upload = client.start_request(&url, options).unwrap();
+            let code = receive_while_serving(&mut client, &reset);
+            let status = client
+                .take_outcome(upload)
+                .and_then(|outcome| outcome.ok())
+                .map(|response| response.status);
+
+            assert_eq!(
+                (code, status),
+                (Some(error.to_wire()), answered),
+                "{end:?}: a stream whose body is not sent to its end is reset once its request is over, as QuicHttpStream::Close does, or it stays open and its pings keep the connection, and with QUIC_BAD_APPLICATION_PAYLOAD for a status that QuicChromiumClientStream::OnInitialHeadersComplete refuses"
+            );
+        }
+    }
+
+    #[test]
+    fn an_upload_that_a_goaway_refuses_leaves_its_stream_without_a_reset() {
+        let (loopback, reset) = serve_unread_upload(UploadEnd::GoAway);
+        let mut client = build_trusting_client(&loopback);
+        let url = Url::parse(&format!("https://127.0.0.1:{}/", loopback.address.port())).unwrap();
+        let options: RequestOptions<String, String> = RequestOptions {
+            method: HttpMethod::Post,
+            headers: None,
+            body: Some(vec![b'a'; LARGE_BODY_LENGTH]),
+        };
+
+        client.open(&url, loopback.address).unwrap();
+
+        let upload = client.start_request(&url, options).unwrap();
+        let deadline = Instant::now() + VERIFICATION_DEADLINE;
+        let outcome = loop {
+            client.service().unwrap();
+
+            if let Some(outcome) = client.take_outcome(upload) {
+                break outcome;
+            }
+
+            assert!(Instant::now() < deadline, "the request ends");
+            client.wait(VERIFICATION_POLL).unwrap();
+        };
+        let settled = Instant::now() + Duration::from_millis(100);
+
+        while Instant::now() < settled {
+            client.service().unwrap();
+            client.wait(VERIFICATION_POLL).unwrap();
+        }
+
+        assert!(matches!(outcome, Err(RequestFailure::Unprocessed(_))));
+        assert!(
+            reset.try_recv().is_err(),
+            "QuicChromiumClientStream::Handle::OnError lets go of the stream, so QuicHttpStream::Close has none to reset"
+        );
+    }
+
+    #[test]
+    fn a_head_that_flow_control_holds_back_goes_out_once_the_server_grants_more() {
+        let small_stream_window = {
+            let mut transport = quinn::TransportConfig::default();
+
+            transport.stream_receive_window(SMALL_STREAM_WINDOW.into());
+            transport
+        };
+        let small_connection_window = {
+            let mut transport = quinn::TransportConfig::default();
+
+            transport.receive_window(SMALL_CONNECTION_WINDOW.into());
+            transport
+        };
+
+        for transport in [small_stream_window, small_connection_window] {
+            let loopback = serve_with_transport(transport, 0, |endpoint| {
+                serve_connections(endpoint, Departure::Stays)
+            });
+            let mut client = build_trusting_client(&loopback);
+            let url =
+                Url::parse(&format!("https://127.0.0.1:{}/", loopback.address.port())).unwrap();
+            let padding = "a".repeat(PADDING_LENGTH);
+
+            client.open(&url, loopback.address).unwrap();
+
+            let requests = [Some(vec![b'a'; LARGE_BODY_LENGTH]), None].map(|body| {
+                client
+                    .start_request(
+                        &url,
+                        RequestOptions {
+                            method: HttpMethod::Post,
+                            headers: Some(vec![(PADDING_HEADER_NAME, padding.as_str())]),
+                            body,
+                        },
+                    )
+                    .unwrap()
+            });
+
+            assert_eq!(
+                requests.map(|exchange_id| drive_exchange(&mut client, exchange_id)),
+                [Some(200), Some(200)]
+            );
+        }
+    }
+
+    #[test]
+    fn a_request_past_the_stream_limit_reports_it_once_and_goes_out_when_the_limit_is_raised() {
+        let served = Arc::new(Mutex::new(None));
+        let mut transport = quinn::TransportConfig::default();
+
+        transport.max_concurrent_bidi_streams(1u32.into());
+
+        let loopback = serve_with_transport(transport, 0, {
+            let served = served.clone();
+
+            |endpoint| async move {
+                if let Some(incoming) = endpoint.accept().await
+                    && let Ok(connection) = incoming.await
+                {
+                    *served.lock().unwrap() = Some(connection.clone());
+                    serve_requests(connection, Departure::Stays).await;
+                }
+            }
+        });
+        let mut client = build_trusting_client(&loopback);
+        let url = Url::parse(&format!(
+            "https://127.0.0.1:{}{HELD_PATH}",
+            loopback.address.port()
+        ))
+        .unwrap();
+
+        client.open(&url, loopback.address).unwrap();
+
+        let requests = [(); 2].map(|()| {
+            client
+                .start_request(&url, RequestOptions::new(HttpMethod::Get))
+                .unwrap()
+        });
+        let statuses = requests.map(|exchange_id| drive_exchange(&mut client, exchange_id));
+        let reports = served
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|connection| connection.stats().frame_rx.streams_blocked_bidi);
+
+        assert_eq!(
+            (statuses, reports),
+            ([Some(200), Some(200)], Some(1)),
+            "a request asks for a stream when it starts and again when MAX_STREAMS arrives, as QuicChromiumClientSession::TryCreateStream and OnCanCreateNewOutgoingStream do, and each refusal sends one STREAMS_BLOCKED"
+        );
+    }
+
+    #[test]
+    fn an_idle_connection_wakes_its_client_only_for_packets_and_timers() {
+        let loopback = serve_loopback(1 << 20);
+        let mut client = build_trusting_client(&loopback);
+
+        request_loopback(&mut client, &loopback, "/", None).unwrap();
+
+        let end = Instant::now() + IDLE_OBSERVATION;
+        let wakes = std::iter::from_fn(|| {
+            let wait = end.checked_duration_since(Instant::now())?;
+
+            client.service().unwrap();
+            client.wait(wait).unwrap();
+
+            Some(())
+        })
+        .count();
+
+        assert!(
+            wakes < IDLE_WAKE_LIMIT,
+            "a stream with nothing left to write no longer counts as writable; it wakes the client every millisecond otherwise ({wakes} times)"
         );
     }
 

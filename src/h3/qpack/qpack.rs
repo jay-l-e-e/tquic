@@ -14,6 +14,7 @@
 
 //! HTTP/3 header compression (QPACK).
 
+use std::borrow::Cow;
 use std::cmp;
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
@@ -56,18 +57,6 @@ const INDEXED_WITH_POST_BASE: u8 = 0b0001_0000;
 /// |  Value String (Length bytes)  |
 /// +-------------------------------+
 const LITERAL_WITH_NAME_REF: u8 = 0b0100_0000;
-
-/// A literal field line with post-Base name reference representation
-/// starts with the '0000' 4-bit pattern.
-///   0   1   2   3   4   5   6   7
-/// +---+---+---+---+---+---+---+---+
-/// | 0 | 0 | 0 | 0 | N |NameIdx(3+)|
-/// +---+---+---+---+---+-----------+
-/// | H |     Value Length (7+)     |
-/// +---+---------------------------+
-/// |  Value String (Length bytes)  |
-/// +-------------------------------+
-const LITERAL_WITH_POST_BASE: u8 = 0b0000_0000;
 
 /// The literal field line with literal name representation starts with
 /// the '001' 3-bit pattern.
@@ -896,6 +885,7 @@ pub struct QpackDecoder {
 }
 
 impl QpackDecoder {
+    #[cfg(test)]
     pub fn new() -> QpackDecoder {
         QpackDecoder::default()
     }
@@ -942,50 +932,55 @@ impl QpackDecoder {
         Ok((required_insert_count, off))
     }
 
-    pub fn read_required_insert_count(&self, buf: &[u8]) -> Result<u64> {
-        Ok(self.decode_required_insert_count(buf)?.0)
+    /// Decode the prefix of a field section to its required insert count, its base and the
+    /// length of the prefix.
+    pub fn decode_prefix(&self, buf: &[u8]) -> Result<(u64, u64, usize)> {
+        let (required_insert_count, count_length) = self.decode_required_insert_count(buf)?;
+        let buf = &buf[count_length..];
+        let is_base_negative = buf.first().is_some_and(|first| first & 0x80 != 0);
+        let (delta_base, base_length) = decode_int(buf, 7)?;
+        let base = match is_base_negative {
+            true => required_insert_count.checked_sub(delta_base.saturating_add(1)),
+            false => required_insert_count.checked_add(delta_base),
+        }
+        .ok_or(Http3Error::QpackDecompressionFailed)?;
+
+        Ok((required_insert_count, base, count_length + base_length))
     }
 
-    fn read_entry(
-        &self,
-        absolute_index: Option<u64>,
-        required_insert_count: u64,
-    ) -> Result<Header> {
-        absolute_index
-            .filter(|index| *index < required_insert_count)
-            .and_then(|index| self.table.read(index))
-            .cloned()
-            .ok_or(Http3Error::QpackDecompressionFailed)
-    }
-
-    /// Decode a QPACK header block into a list of headers.
-    pub fn decode(&mut self, mut buf: &[u8], max_size: u64) -> Result<(Vec<Header>, usize)> {
-        let buf_len = buf.len();
+    /// Decode a QPACK header block into a list of headers, and whether they stay within the
+    /// given size. Behind the size nothing is kept, but the block is still read to its end, as
+    /// Chrome closes the connection over an error there too.
+    // https://quiche.googlesource.com/quiche/+/ac027f3065b8dcdf268386040785a5dc759f79a9/quiche/quic/core/qpack/qpack_decoded_headers_accumulator.cc
+    pub fn decode(&mut self, mut buf: &[u8], max_size: u64) -> Result<(Vec<Header>, bool)> {
         let mut out = Vec::new();
-        let mut left = max_size;
+        let mut left = Some(max_size);
 
-        let (req_insert_count, off) = self.decode_required_insert_count(buf)?;
+        let (req_insert_count, base, off) = self.decode_prefix(buf)?;
+        buf = &buf[off..];
         if req_insert_count > self.table.inserted_count {
             return Err(Http3Error::QpackDecompressionFailed);
         }
-
-        buf = &buf[off..];
-        let is_base_negative = buf.first().is_some_and(|first| first & 0x80 != 0);
-        let (delta_base, off) = decode_int(buf, 7)?;
-        buf = &buf[off..];
-        let base = match is_base_negative {
-            true => req_insert_count.checked_sub(delta_base.saturating_add(1)),
-            false => req_insert_count.checked_add(delta_base),
-        }
-        .ok_or(Http3Error::QpackDecompressionFailed)?;
         trace!(
             "QpackDecoder Header count={} base={}",
             req_insert_count, base
         );
 
+        let mut used_insert_count = 0;
+        let mut read_entry = |absolute_index: Option<u64>| {
+            let index = absolute_index
+                .filter(|index| *index < req_insert_count)
+                .ok_or(Http3Error::QpackDecompressionFailed)?;
+            used_insert_count = cmp::max(used_insert_count, index + 1);
+
+            self.table
+                .read(index)
+                .ok_or(Http3Error::QpackDecompressionFailed)
+        };
+
         while !buf.is_empty() {
             let first = buf[0];
-            let header = match Representation::from(first) {
+            let (name, value): (Cow<[u8]>, Cow<[u8]>) = match Representation::from(first) {
                 Representation::Indexed => {
                     const STATIC: u8 = 0x40;
                     let static_idx = first & STATIC == STATIC;
@@ -996,14 +991,16 @@ impl QpackDecoder {
                     match static_idx {
                         true => {
                             let (name, value) = decode_static(index)?;
-                            Header(name.to_vec(), value.to_vec())
+                            (name.into(), value.into())
                         }
-                        false => self.read_entry(
-                            index
-                                .checked_add(1)
-                                .and_then(|offset| base.checked_sub(offset)),
-                            req_insert_count,
-                        )?,
+                        false => {
+                            let entry = read_entry(
+                                index
+                                    .checked_add(1)
+                                    .and_then(|offset| base.checked_sub(offset)),
+                            )?;
+                            (entry.name().into(), entry.value().into())
+                        }
                     }
                 }
 
@@ -1012,7 +1009,8 @@ impl QpackDecoder {
                     buf = &buf[off..];
                     trace!("QpackDecoder Indexed With Post Base index={}", index);
 
-                    self.read_entry(base.checked_add(index), req_insert_count)?
+                    let entry = read_entry(base.checked_add(index))?;
+                    (entry.name().into(), entry.value().into())
                 }
 
                 Representation::LiteralWithNameRef => {
@@ -1028,19 +1026,16 @@ impl QpackDecoder {
                     );
 
                     let name = match static_idx {
-                        true => decode_static(name_idx)?.0.to_vec(),
-                        false => {
-                            self.read_entry(
-                                name_idx
-                                    .checked_add(1)
-                                    .and_then(|offset| base.checked_sub(offset)),
-                                req_insert_count,
-                            )?
-                            .0
-                        }
+                        true => decode_static(name_idx)?.0,
+                        false => read_entry(
+                            name_idx
+                                .checked_add(1)
+                                .and_then(|offset| base.checked_sub(offset)),
+                        )?
+                        .name(),
                     };
 
-                    Header(name, value)
+                    (name.into(), value.into())
                 }
 
                 Representation::LiteralWithPostBase => {
@@ -1053,11 +1048,8 @@ impl QpackDecoder {
                         name_idx, value
                     );
 
-                    let name = self
-                        .read_entry(base.checked_add(name_idx), req_insert_count)?
-                        .0;
-
-                    Header(name, value)
+                    let entry = read_entry(base.checked_add(name_idx))?;
+                    (entry.name().into(), value.into())
                 }
 
                 Representation::Literal => {
@@ -1068,17 +1060,23 @@ impl QpackDecoder {
                     buf = &buf[off..];
                     trace!("QpackDecoder Literal name={:?} value={:?}", name, value);
 
-                    Header(name, value)
+                    (name.into(), value.into())
                 }
             };
 
-            left = left
-                .checked_sub(compute_entry_size(&header))
-                .ok_or(Http3Error::ExcessiveLoad)?;
-            out.push(header);
+            if let Some(size) = left {
+                left = size.checked_sub(compute_entry_size(&(name.as_ref(), value.as_ref())));
+                out.push(Header(name.into_owned(), value.into_owned()));
+            }
         }
 
-        Ok((out, buf_len - buf.len()))
+        // RFC 9204 leaves a larger count than needed to the decoder, Chrome refuses it.
+        // https://quiche.googlesource.com/quiche/+/ac027f3065b8dcdf268386040785a5dc759f79a9/quiche/quic/core/qpack/qpack_progressive_decoder.cc
+        if used_insert_count != req_insert_count {
+            return Err(Http3Error::QpackDecompressionFailed);
+        }
+
+        Ok((out, left.is_some()))
     }
 
     /// Decode a string in huffman encoding or literal.
@@ -1316,7 +1314,7 @@ mod tests {
         assert_eq!(encoded.len(), 137);
 
         let mut dec = QpackDecoder::new();
-        assert_eq!(dec.decode(&encoded, u64::MAX), Ok((headers, encoded.len())));
+        assert_eq!(dec.decode(&encoded, u64::MAX), Ok((headers, true)));
     }
 
     #[test]
@@ -1349,10 +1347,7 @@ mod tests {
         for (headers, encoded) in cases {
             assert_eq!(encoder.encode(0, &headers), Ok(encoded.clone()));
 
-            assert_eq!(
-                decoder.decode(&encoded, 1024 * 16),
-                Ok((headers, encoded.len()))
-            );
+            assert_eq!(decoder.decode(&encoded, 1024 * 16), Ok((headers, true)));
         }
     }
 
@@ -1406,7 +1401,7 @@ mod tests {
             .unwrap();
 
         let section = [0x03, 0x81, 0x10, 0x11];
-        assert_eq!(decoder.read_required_insert_count(&section), Ok(2));
+        assert_eq!(decoder.decode_prefix(&section).unwrap().0, 2);
         assert_eq!(
             decoder.decode(&section, 1024 * 16),
             Ok((
@@ -1414,7 +1409,7 @@ mod tests {
                     h3::Header::new(b":authority", b"www.example.com"),
                     h3::Header::new(b":path", b"/sample/path"),
                 ],
-                section.len()
+                true
             ))
         );
 
@@ -1437,7 +1432,7 @@ mod tests {
                     h3::Header::new(b":path", b"/"),
                     h3::Header::new(b"custom-key", b"custom-value"),
                 ],
-                section.len()
+                true
             ))
         );
 
@@ -1461,14 +1456,14 @@ mod tests {
             decoder.decode(&section, 1024 * 16),
             Ok((
                 vec![h3::Header::new(b"a", b"x"), h3::Header::new(b"c", b"y")],
-                section.len()
+                true
             ))
         );
 
         let section = [0x03, 0x00, 0x40, 0x01, 0x7a];
         assert_eq!(
             decoder.decode(&section, 1024 * 16),
-            Ok((vec![h3::Header::new(b"c", b"z")], section.len()))
+            Ok((vec![h3::Header::new(b"c", b"z")], true))
         );
 
         decoder.finish_section(0, 2).unwrap();
@@ -1490,7 +1485,10 @@ mod tests {
         assert_eq!(decoder.inserted_count(), 1);
         assert_eq!(
             decoder.decode(&[0x02, 0x80, 0x10], 1024 * 16),
-            Ok((vec![h3::Header::new(b":authority", b"www.example.com")], 3))
+            Ok((
+                vec![h3::Header::new(b":authority", b"www.example.com")],
+                true
+            ))
         );
     }
 
@@ -1506,26 +1504,35 @@ mod tests {
 
         assert_eq!(decoder.inserted_count(), 3);
         assert_eq!(
-            decoder.decode(&[0x04, 0x00, 0x81], 1024 * 16),
-            Ok((vec![h3::Header::new(b"c", b"d")], 3))
+            decoder.decode(&[0x03, 0x00, 0x80], 1024 * 16),
+            Ok((vec![h3::Header::new(b"c", b"d")], true))
         );
         assert_eq!(
-            decoder.decode(&[0x04, 0x00, 0x82], 1024 * 16),
+            decoder.decode(&[0x02, 0x00, 0x80], 1024 * 16),
             Err(Http3Error::QpackDecompressionFailed)
+        );
+        assert_eq!(
+            decoder.decode(&[0x04, 0x00, 0x81], 1024 * 16),
+            Err(Http3Error::QpackDecompressionFailed),
+            "Chrome refuses a section that needs fewer entries than it names"
         );
     }
 
     #[test]
-    fn qpack_decode_refuses_a_section_over_the_size_limit() {
+    fn qpack_decode_reads_a_section_over_the_size_limit_to_its_end() {
         let mut decoder = QpackDecoder::new();
 
         assert_eq!(
             decoder.decode(&[0x00, 0x00, 0xd1], 42),
-            Ok((vec![h3::Header::new(b":method", b"GET")], 3))
+            Ok((vec![h3::Header::new(b":method", b"GET")], true))
         );
         assert_eq!(
-            decoder.decode(&[0x00, 0x00, 0xd1], 41),
-            Err(Http3Error::ExcessiveLoad)
+            decoder.decode(&[0x00, 0x00, 0xd1, 0xd1], 41),
+            Ok((vec![h3::Header::new(b":method", b"GET")], false))
+        );
+        assert_eq!(
+            decoder.decode(&[0x00, 0x00, 0xd1, 0xff], 41),
+            Err(Http3Error::QpackDecompressionFailed)
         );
     }
 
@@ -1538,9 +1545,9 @@ mod tests {
             decoder.process(&[0x41, 0x61, 0x00]).unwrap();
         }
 
-        assert_eq!(decoder.read_required_insert_count(&[0x09, 0x00]), Ok(20));
+        assert_eq!(decoder.decode_prefix(&[0x09, 0x00]).unwrap().0, 20);
         assert_eq!(
-            decoder.read_required_insert_count(&[0x0d, 0x00]),
+            decoder.decode_prefix(&[0x0d, 0x00]),
             Err(Http3Error::QpackDecompressionFailed)
         );
     }
@@ -1550,7 +1557,7 @@ mod tests {
         let mut decoder = QpackDecoder::with_maximum_capacity(220);
         let section = [0x03, 0x81, 0x10, 0x11];
 
-        assert_eq!(decoder.read_required_insert_count(&section), Ok(2));
+        assert_eq!(decoder.decode_prefix(&section).unwrap().0, 2);
         assert_eq!(decoder.inserted_count(), 0);
         assert_eq!(
             decoder.decode(&section, 1024 * 16),
@@ -1578,7 +1585,7 @@ mod tests {
             Err(Http3Error::QpackEncoderStreamError)
         );
         assert_eq!(
-            decoder.read_required_insert_count(&[0x01, 0x00]),
+            decoder.decode_prefix(&[0x01, 0x00]),
             Err(Http3Error::QpackDecompressionFailed)
         );
     }
@@ -1617,7 +1624,7 @@ mod tests {
         decoder.process(&instructions).unwrap();
         assert_eq!(
             decoder.decode(&section, 1024 * 16),
-            Ok((headers.clone(), section.len()))
+            Ok((headers.clone(), true))
         );
 
         decoder.finish_section(0, 2).unwrap();
@@ -1649,10 +1656,7 @@ mod tests {
         assert_eq!(instructions, vec![0x80, 0x01, b'b']);
 
         decoder.process(&instructions).unwrap();
-        assert_eq!(
-            decoder.decode(&section, 1024 * 16),
-            Ok((headers, section.len()))
-        );
+        assert_eq!(decoder.decode(&section, 1024 * 16), Ok((headers, true)));
     }
 
     #[test]
@@ -1782,10 +1786,7 @@ mod tests {
         assert_eq!(instructions, vec![0x01]);
 
         decoder.process(&instructions).unwrap();
-        assert_eq!(
-            decoder.decode(&section, 1024 * 16),
-            Ok((headers, section.len()))
-        );
+        assert_eq!(decoder.decode(&section, 1024 * 16), Ok((headers, true)));
     }
 
     #[test]
@@ -1820,11 +1821,8 @@ mod tests {
             assert_eq!(section[0], encoded_insert_count);
 
             decoder.process(&encoder.take_instructions()).unwrap();
-            let required_insert_count = decoder.read_required_insert_count(&section).unwrap();
-            assert_eq!(
-                decoder.decode(&section, 1024 * 16),
-                Ok((headers, section.len()))
-            );
+            let required_insert_count = decoder.decode_prefix(&section).unwrap().0;
+            assert_eq!(decoder.decode(&section, 1024 * 16), Ok((headers, true)));
             decoder
                 .finish_section(stream_id, required_insert_count)
                 .unwrap();

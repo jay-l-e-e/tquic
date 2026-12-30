@@ -34,22 +34,17 @@ use crate::Error;
 use crate::Result;
 use crate::codec::Decoder;
 use crate::tls;
-use crate::tls::TlsSessionData;
 use crate::tls::boringssl::crypto;
-use crate::tls::key;
 
 pub type SslCtx = SSL_CTX;
 type Ssl = SSL;
 type SslCipher = SSL_CIPHER;
 type SslSession = SSL_SESSION;
-type X509Store = X509_STORE;
 type CryptoBuffer = CRYPTO_BUFFER;
-type CryptoBufferPool = CRYPTO_BUFFER_POOL;
 type Cbb = CBB;
 type CryptoExData = CRYPTO_EX_DATA;
 
 /// Certificate Compression Algorithm IDs from RFC 8879
-#[repr(C)]
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum CertCompressionAlgorithm {
     /// zlib compression (RFC 1950)
@@ -336,14 +331,11 @@ fn copy_session_without_early_data(ctx: *const SslCtx, session: &[u8]) -> Result
 /// to SSL/TLS session establishment.
 pub(crate) struct Context {
     ctx_raw: *mut SslCtx,
-    owned: bool,
 }
 
 impl Drop for Context {
     fn drop(&mut self) {
-        if self.owned {
-            unsafe { SSL_CTX_free(self.as_mut_ptr()) }
-        }
+        unsafe { SSL_CTX_free(self.as_mut_ptr()) }
     }
 }
 
@@ -363,10 +355,7 @@ impl Context {
             return Err(Error::TlsFail("SSL context is null".to_string()));
         }
 
-        let mut ctx = Context {
-            ctx_raw,
-            owned: true,
-        };
+        let mut ctx = Context { ctx_raw };
 
         ctx.set_session_callback();
         Ok(ctx)
@@ -381,15 +370,6 @@ impl Context {
         }
 
         unsafe { OPENSSL_sk_num(objects.cast()) }
-    }
-
-    /// Create a new TLS context with SSL_CTX.
-    /// The caller is responsible for the memory of SSL_CTX when use this function.
-    pub fn new_with_ssl_ctx(ssl_ctx: *mut SslCtx) -> Context {
-        Self {
-            ctx_raw: ssl_ctx,
-            owned: false,
-        }
     }
 
     /// Return the mutable pointer of the inner SSL_CTX.
@@ -881,18 +861,6 @@ impl Session {
         }
     }
 
-    pub fn enable_signed_cert_timestamps(&mut self) {
-        unsafe {
-            SSL_enable_signed_cert_timestamps(self.as_mut_ptr());
-        }
-    }
-
-    pub fn enable_ocsp_stapling(&mut self) {
-        unsafe {
-            SSL_enable_ocsp_stapling(self.as_mut_ptr());
-        }
-    }
-
     pub fn set_renegotiate_mode(&mut self, mode: SslRenegotiateMode) {
         unsafe {
             SSL_set_renegotiate_mode(self.as_mut_ptr(), mode);
@@ -1154,117 +1122,10 @@ impl Session {
         unsafe { SSL_reset_early_data_reject(self.as_mut_ptr()) };
     }
 
-    /// Return the current write encryption level.
-    pub fn write_level(&self) -> tls::Level {
-        let lvl = unsafe { SSL_quic_write_level(self.as_ptr()) };
-        match lvl {
-            ssl_encryption_level_t::ssl_encryption_initial => tls::Level::Initial,
-            ssl_encryption_level_t::ssl_encryption_early_data => tls::Level::ZeroRTT,
-            ssl_encryption_level_t::ssl_encryption_handshake => tls::Level::Handshake,
-            ssl_encryption_level_t::ssl_encryption_application => tls::Level::OneRTT,
-            _ => tls::Level::Initial,
-        }
-    }
-
     /// Return the cipher suite used by ssl.
     pub fn cipher(&self) -> Option<crypto::Algorithm> {
         let cipher = map_result_ptr(unsafe { SSL_get_current_cipher(self.as_ptr()) });
         get_cipher_from_ptr(cipher.ok()?).ok()
-    }
-
-    /// Return a human-readable name for the curve used by ssl.
-    pub fn curve(&self) -> Option<String> {
-        let curve = unsafe {
-            let curve_id = SSL_get_curve_id(self.as_ptr());
-            if curve_id == 0 {
-                return None;
-            }
-
-            let curve_name = SSL_get_curve_name(curve_id);
-            match ffi::CStr::from_ptr(curve_name).to_str() {
-                Ok(v) => v,
-                Err(_) => return None,
-            }
-        };
-
-        Some(curve.to_string())
-    }
-
-    /// Returns a human-readable name for signature algorithm used by the peer.
-    pub fn peer_sign_algor(&self) -> Option<String> {
-        let sigalg = unsafe {
-            let sigalg_id = SSL_get_peer_signature_algorithm(self.as_ptr());
-            if sigalg_id == 0 {
-                return None;
-            }
-
-            let sigalg_name = SSL_get_signature_algorithm_name(sigalg_id, 1);
-            match ffi::CStr::from_ptr(sigalg_name).to_str() {
-                Ok(v) => v,
-                Err(_) => return None,
-            }
-        };
-
-        Some(sigalg.to_string())
-    }
-
-    /// Return the peer's certificate chain.
-    pub fn peer_cert_chain(&self) -> Option<Vec<&[u8]>> {
-        let cert_chain = unsafe {
-            let chain_ptr = SSL_get0_peer_certificates(self.as_ptr());
-            if chain_ptr.is_null() {
-                return None;
-            }
-
-            let stack = chain_ptr as *const OPENSSL_STACK;
-            let num = OPENSSL_sk_num(stack);
-            if num == 0 {
-                return None;
-            }
-
-            let mut cert_chain = vec![];
-            for i in 0..num {
-                let buf_ptr = OPENSSL_sk_value(stack, i) as *const CryptoBuffer;
-                let buffer = map_result_ptr(buf_ptr).ok()?;
-                let out_len = CRYPTO_BUFFER_len(buffer);
-                if out_len == 0 {
-                    return None;
-                }
-
-                let out = CRYPTO_BUFFER_data(buffer);
-                let slice = slice::from_raw_parts(out, out_len);
-                cert_chain.push(slice);
-            }
-            cert_chain
-        };
-
-        Some(cert_chain)
-    }
-
-    /// Return the peer's certificate.
-    pub fn peer_cert(&self) -> Option<&[u8]> {
-        let peer_cert = unsafe {
-            let chain_ptr = SSL_get0_peer_certificates(self.as_ptr());
-            if chain_ptr.is_null() {
-                return None;
-            }
-            let stack = chain_ptr as *const OPENSSL_STACK;
-            if OPENSSL_sk_num(stack) == 0 {
-                return None;
-            }
-
-            let buf_ptr = OPENSSL_sk_value(stack, 0) as *const CryptoBuffer;
-            let buffer = map_result_ptr(buf_ptr).ok()?;
-            let out_len = CRYPTO_BUFFER_len(buffer);
-            if out_len == 0 {
-                return None;
-            }
-
-            let out = CRYPTO_BUFFER_data(buffer);
-            slice::from_raw_parts(out, out_len)
-        };
-
-        Some(peer_cert)
     }
 
     pub fn early_data_reason(&self) -> SslEarlyDataReason {
@@ -1302,12 +1163,6 @@ impl Session {
     /// to send or receive early data.
     pub fn is_in_early_data(&self) -> bool {
         unsafe { SSL_in_early_data(self.as_ptr()) == 1 }
-    }
-
-    /// Resets ssl to allow another connection.
-    pub fn clear(&mut self) -> Result<()> {
-        let rc = unsafe { SSL_clear(self.as_mut_ptr()) };
-        self.map_result_ssl(rc, None)
     }
 
     fn as_ptr(&self) -> *const Ssl {
@@ -2036,8 +1891,11 @@ mod tests {
     }
 
     fn read_selectable_alpn(config: &mut tls::TlsConfig) -> Option<Vec<Vec<u8>>> {
-        get_ctx_data_from_ptr::<ApplicationProtocols>(config.ssl_ctx(), *CONTEXT_DATA_INDEX)
-            .map(|protocols| protocols.selectable.clone())
+        get_ctx_data_from_ptr::<ApplicationProtocols>(
+            config.tls_ctx.as_mut_ptr(),
+            *CONTEXT_DATA_INDEX,
+        )
+        .map(|protocols| protocols.selectable.clone())
     }
 
     fn read_client_hello(config: &tls::TlsConfig) -> Vec<u8> {

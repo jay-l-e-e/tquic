@@ -60,7 +60,6 @@ pub(crate) trait MultipathScheduler {
 }
 
 /// Available multipath scheduling algorithms.
-#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MultipathAlgorithm {
     /// The scheduler sends packets over the path with the lowest smoothed RTT
@@ -137,13 +136,13 @@ pub(crate) mod tests {
         /// Create context for multipath scheduler.
         pub(crate) fn new() -> Result<MultipathTester> {
             let path = new_test_path("127.0.0.1:443", "127.0.0.1:8443", true, 200);
-            let mut paths = PathMap::new(path, 8, crate::ANTI_AMPLIFICATION_FACTOR);
+            let mut paths = PathMap::new(path, 8);
             paths.enable_multipath();
 
             let spaces = PacketNumSpaceMap::new();
 
             let params = stream::StreamTransportParams::from(&TransportParams::default());
-            let streams = StreamMap::new(1024 * 1024, 1024 * 1024, params);
+            let streams = StreamMap::new(params);
 
             Ok(MultipathTester {
                 paths,

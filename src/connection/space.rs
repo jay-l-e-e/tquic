@@ -14,7 +14,6 @@
 
 use std::collections::VecDeque;
 use std::collections::hash_map::IterMut;
-use std::time::Duration;
 use std::time::Instant;
 
 use rustc_hash::FxHashMap;
@@ -27,8 +26,7 @@ use crate::window::SeqNumWindow;
 
 pub const MAX_NON_ACK_ELICITING: usize = 24;
 
-/// Packet numbers are divided into three spaces in QUIC
-pub const SPACE_COUNT: usize = 3;
+const FIRST_PKT_NUM: u64 = 1;
 
 /// Packet number space identifiers.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
@@ -150,16 +148,17 @@ pub struct PacketNumSpace {
 
     /// Number of ack-eliciting packets in flight.
     pub ack_eliciting_in_flight: u64,
-
-    /// Packet number space for application data
-    pub is_data: bool,
 }
 
 impl PacketNumSpace {
     pub fn new(id: SpaceId) -> Self {
         PacketNumSpace {
             id,
-            next_pkt_num: if id == SpaceId::Initial { 1 } else { 0 },
+            next_pkt_num: if id == SpaceId::Initial {
+                FIRST_PKT_NUM
+            } else {
+                0
+            },
             consecutive_non_ack_eliciting_sent: 0,
             lowest_1rtt_pkt_num: u64::MAX,
             largest_rx_pkt_num: 0,
@@ -189,7 +188,6 @@ impl PacketNumSpace {
             loss_probes: 0,
             bytes_in_flight: 0,
             ack_eliciting_in_flight: 0,
-            is_data: id != SpaceId::Initial && id != SpaceId::Handshake,
         }
     }
 
@@ -268,6 +266,30 @@ impl PacketNumSpaceMap {
             .unwrap_or_default()
     }
 
+    /// Return the smallest packet number the peer may still wait for in the
+    /// specified space.
+    pub fn least_awaited_pkt_num(&self, space_id: SpaceId) -> u64 {
+        let least_in_flight = self
+            .spaces
+            .values()
+            .filter_map(|space| {
+                space
+                    .sent
+                    .iter()
+                    .find(|sent| sent.in_flight && sent.time_acked.is_none())
+            })
+            .map(|sent| sent.pkt_num)
+            .min();
+
+        self.get(space_id)
+            .and_then(PacketNumSpace::get_largest_acked_pkt)
+            .map_or(FIRST_PKT_NUM, |largest_acked| {
+                least_in_flight.map_or(largest_acked + 1, |least_in_flight| {
+                    least_in_flight.min(largest_acked + 1)
+                })
+            })
+    }
+
     /// Get an immutable reference to the specified space.
     pub fn get(&self, space_id: SpaceId) -> Option<&PacketNumSpace> {
         match space_id {
@@ -304,6 +326,7 @@ impl PacketNumSpaceMap {
     }
 
     /// Delete extra packet number space for Multipath QUIC.
+    #[cfg(test)]
     pub fn drop(&mut self, space_id: SpaceId) {
         match space_id {
             SpaceId::Initial => self.spaces.remove(&0),
@@ -439,18 +462,6 @@ impl std::fmt::Debug for SentPacket {
     }
 }
 
-/// Metadata of acknowledged packet
-pub struct AckedPacket {
-    /// The packet number of the sent packet.
-    pub pkt_num: u64,
-
-    /// The time the packet was sent.
-    pub time_sent: Instant,
-
-    /// The Duration between the time the packet is sent and acknowledged
-    pub rtt: Duration,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BufferType {
     High = 0,
@@ -500,6 +511,7 @@ impl BufferQueue {
     }
 
     /// Move all the frames into self.
+    #[cfg(test)]
     pub fn append(&mut self, frames: &mut VecDeque<frame::Frame>, queue_type: BufferType) {
         self.count += frames.len();
         self.queues[queue_type as usize].append(frames)

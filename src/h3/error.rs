@@ -12,10 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fmt;
-use std::fmt::Write;
-
-use strum::IntoEnumIterator;
 use strum_macros::EnumIter;
 
 /// An HTTP/3 error.
@@ -138,37 +134,6 @@ impl Http3Error {
             Http3Error::Done => 0x102,
         }
     }
-
-    /// Return the error number using by the C caller.
-    pub(crate) fn to_errno(&self) -> libc::ssize_t {
-        match self {
-            Http3Error::NoError => 0,
-            Http3Error::Done => -1,
-            Http3Error::GeneralProtocolError => -2,
-            Http3Error::InternalError => -3,
-            Http3Error::StreamCreationError => -4,
-            Http3Error::ClosedCriticalStream => -5,
-            Http3Error::FrameUnexpected => -6,
-            Http3Error::FrameError => -7,
-            Http3Error::ExcessiveLoad => -8,
-            Http3Error::IdError => -9,
-            Http3Error::SettingsError => -10,
-            Http3Error::MissingSettings => -11,
-            // -12 reserved
-            Http3Error::StreamBlocked => -13,
-            Http3Error::RequestRejected => -14,
-            Http3Error::RequestCancelled => -15,
-            Http3Error::RequestIncomplete => -16,
-            Http3Error::MessageError => -17,
-            Http3Error::ConnectError => -18,
-            Http3Error::VersionFallback => -19,
-            Http3Error::QpackDecompressionFailed => -20,
-            Http3Error::QpackEncoderStreamError => -21,
-            Http3Error::QpackDecoderStreamError => -22,
-
-            Http3Error::TransportError(quic_error) => quic_error.to_errno() - 1000,
-        }
-    }
 }
 
 impl std::fmt::Display for Http3Error {
@@ -195,6 +160,7 @@ impl std::convert::From<crate::error::Error> for Http3Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use strum::IntoEnumIterator;
 
     #[test]
     fn error_to_wire() {
@@ -206,17 +172,6 @@ mod tests {
             }
             if found_internal_err {
                 assert_eq!(err.to_wire(), 0x102);
-            }
-        }
-    }
-
-    #[test]
-    fn error_to_errno() {
-        for err in Http3Error::iter() {
-            if err == Http3Error::NoError {
-                assert_eq!(err.to_errno(), 0);
-            } else {
-                assert!(err.to_errno() < 0);
             }
         }
     }

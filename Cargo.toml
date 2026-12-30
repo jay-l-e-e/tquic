@@ -1,21 +1,18 @@
 [package]
 name = "tquic-mimic-chromium-client"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2024"
 rust-version = "1.90.0"
 license = "Apache-2.0"
 repository = "https://github.com/jay-l-e-e/tquic"
-homepage = "https://github.com/jay-l-e-e/tquic"
-description = "A high-performance, lightweight, and cross-platform QUIC client that mimics chromium network stack"
+description = "An HTTP/3 client that behaves as the QUIC client of Chrome does"
 keywords = ["quic"]
 categories = ["network-programming"]
-build = "src/build.rs"
 include = [
     "/*.md",
     "/*.toml",
     "/LICENSE",
-    "/src",
-    "/include"
+    "/src"
 ]
 
 [package.metadata.docs.rs]
@@ -25,11 +22,8 @@ features = ["qlog"]
 [features]
 default = ["qlog"]
 
-# build the FFI API
-ffi = []
-
 # enable support for the qlog
-qlog = ["dep:serde", "dep:serde_derive", "dep:serde_with"]
+qlog = ["dep:hex", "dep:serde", "dep:serde_derive", "dep:serde_with"]
 
 [workspace.dependencies]
 boring-sys-vendit = "0.0.4"
@@ -42,7 +36,6 @@ hex = "0.4"
 lazy_static = "1"
 libc = "0.2"
 log = { version = "0.4", features = ["std"] }
-lru = "0.16"
 mio = { version = "1", features = ["net", "os-poll"] }
 priority-queue = "2.7"
 rand = "0.9"
@@ -62,13 +55,10 @@ boring-sys-vendit.workspace = true
 brotli.workspace = true
 bytes.workspace = true
 enumflags2.workspace = true
-env_logger.workspace = true
 flate2.workspace = true
-hex.workspace = true
 lazy_static.workspace = true
 libc.workspace = true
 log.workspace = true
-lru.workspace = true
 mio.workspace = true
 priority-queue.workspace = true
 rand.workspace = true
@@ -81,6 +71,7 @@ smallvec.workspace = true
 strum.workspace = true
 strum_macros.workspace = true
 url.workspace = true
+hex = { workspace = true, optional = true }
 serde = { version = "1.0", features = ["derive"], optional = true }
 serde_derive = { version = "1.0", optional = true }
 serde_with = { version="3.14", optional = true }
@@ -89,6 +80,7 @@ serde_with = { version="3.14", optional = true }
 winapi = { version = "0.3", features = ["mswsock", "wincrypt", "winsock2", "ws2def", "ws2ipdef", "ws2tcpip"] }
 
 [dev-dependencies]
+env_logger.workspace = true
 tempfile = "3.5.0"
 ctor = "0.6"
 criterion = "0.7"
@@ -100,12 +92,6 @@ http = "1"
 rcgen = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
-
-[build-dependencies]
-cmake = "0.1"
-
-[lib]
-crate-type = ["lib", "staticlib", "cdylib"]
 
 [workspace]
 members = ["tools"]

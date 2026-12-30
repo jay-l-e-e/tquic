@@ -184,6 +184,27 @@ pub enum Frame {
 impl Frame {
     /// Decode a QUIC frame
     pub fn from_bytes(buf: &mut bytes::Bytes, pkt: PacketType) -> Result<(Frame, usize)> {
+        let frame_type = buf
+            .as_ref()
+            .read_varint()
+            .map_err(|_| Error::FrameEncodingError)?;
+        let (frame, len) = Frame::parse(buf).map_err(|error| match (error, frame_type) {
+            // The errors Chrome reports for a frame it cannot read.
+            (Error::BufferTooShort, 0x04 | 0x05 | 0x07 | 0x10..=0x13 | 0x15..=0x1b) => {
+                Error::ProtocolViolation
+            }
+            (Error::BufferTooShort, _) => Error::FrameEncodingError,
+            (error, _) => error,
+        })?;
+
+        if !Frame::validate_frame(pkt, &frame) {
+            return Err(Error::ProtocolViolation);
+        }
+
+        Ok((frame, len))
+    }
+
+    fn parse(buf: &bytes::Bytes) -> Result<(Frame, usize)> {
         let mut b = buf.as_ref();
         let len = b.len();
 
@@ -362,10 +383,6 @@ impl Frame {
 
             _ => return Err(Error::FrameEncodingError),
         };
-
-        if !Frame::validate_frame(pkt, &frame) {
-            return Err(Error::InvalidPacket);
-        }
 
         Ok((frame, len - b.len()))
     }
@@ -1333,7 +1350,6 @@ fn parse_ack_frame(frame_type: u64, mut b: &[u8]) -> Result<(Frame, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bytes::BytesMut;
 
     #[test]
     fn paddings() -> Result<()> {
@@ -1963,6 +1979,28 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_cut_short_is_the_error_chrome_reports_for_its_type() {
+        for (frame_type, error) in [
+            (0x02, Error::FrameEncodingError),
+            (0x04, Error::ProtocolViolation),
+            (0x06, Error::FrameEncodingError),
+            (0x07, Error::ProtocolViolation),
+            (0x10, Error::ProtocolViolation),
+            (0x14, Error::FrameEncodingError),
+            (0x18, Error::ProtocolViolation),
+            (0x1c, Error::FrameEncodingError),
+        ] {
+            let mut buf = Bytes::copy_from_slice(&[frame_type]);
+
+            assert_eq!(
+                Frame::from_bytes(&mut buf, PacketType::OneRTT),
+                Err(error),
+                "{frame_type:#x}"
+            );
+        }
+    }
+
+    #[test]
     fn stream_buffer_too_short() -> Result<()> {
         let mut buf = Bytes::from_static(&[
             0x0e, 0x00, 0x00, 0x1c, 0x80, 0x00, 0xcf, 0xff, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff,
@@ -1971,7 +2009,7 @@ mod tests {
         ]);
         assert_eq!(
             Frame::from_bytes(&mut buf, PacketType::OneRTT),
-            Err(Error::BufferTooShort)
+            Err(Error::FrameEncodingError)
         );
 
         Ok(())

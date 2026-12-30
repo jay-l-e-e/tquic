@@ -23,7 +23,6 @@
 //! See <https://www.rfc-editor.org/rfc/rfc9406.html>.
 
 use std::time::Duration;
-use std::time::Instant;
 
 /// Tuning constants. Lower bound of the delay increase sensitivity.
 ///

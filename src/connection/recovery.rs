@@ -13,19 +13,15 @@
 // limitations under the License.
 
 use std::cmp;
-use std::collections::VecDeque;
-use std::ops::Range;
 use std::time;
 use std::time::Duration;
 use std::time::Instant;
 
 use log::*;
 
-use super::Connection;
 use super::HandshakeStatus;
 use super::rtt::RttEstimator;
 use super::rtt::multiply_rounded;
-use super::space::AckedPacket;
 use super::space::PacketNumSpace;
 use super::space::PacketNumSpaceMap;
 use super::space::SentPacket;
@@ -39,8 +35,6 @@ use crate::TIMER_GRANULARITY;
 use crate::congestion_control;
 use crate::congestion_control::CongestionController;
 use crate::congestion_control::Pacer;
-use crate::connection::Timer;
-use crate::frame;
 #[cfg(feature = "qlog")]
 use crate::qlog;
 #[cfg(feature = "qlog")]
@@ -62,6 +56,8 @@ const MINIMUM_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(10);
 const PROBE_TIMEOUT_MEAN_DEVIATION_MULTIPLIER: u32 = 2;
 
 const FIRST_PROBE_TIMEOUT_SMOOTHED_RTT_MULTIPLIER: f64 = 1.5;
+
+const MAX_BURST_BYTES: u64 = 3 * congestion_control::SEGMENT_SIZE;
 
 /// An implementation of the loss detection mechanisms described in
 /// RFC 9002 Section 6 and Appendix A.
@@ -261,8 +257,9 @@ impl Recovery {
             space.largest_acked_pkt = cmp::max(space.largest_acked_pkt, largest_acked_pkt);
         }
 
+        let prior_bytes_in_flight = self.bytes_in_flight as u64;
         if space_id != SpaceId::Initial && space_id != SpaceId::Handshake {
-            self.congestion.begin_ack(now, self.bytes_in_flight as u64);
+            self.congestion.begin_ack(now, prior_bytes_in_flight);
         }
         trace!(
             "now={:?} {} {} BEGIN_ACK inflight={} cwnd={}",
@@ -274,8 +271,14 @@ impl Recovery {
         );
 
         // Detect acked packets
-        let mut newly_acked_pkts = Vec::<AckedPacket>::new();
-        self.detect_acked_packets(ranges, space, &mut newly_acked_pkts, now);
+        let mut newly_acked_pkts = Vec::new();
+        self.detect_acked_packets(
+            ranges,
+            space,
+            prior_bytes_in_flight,
+            &mut newly_acked_pkts,
+            now,
+        );
         if newly_acked_pkts.is_empty() {
             self.set_loss_detection_timer(space_id, spaces, handshake_status, now);
             return Ok((0, 0));
@@ -323,12 +326,22 @@ impl Recovery {
             .then(|| now.saturating_duration_since(sent_pkt.time_sent))
     }
 
+    /// Return true if the packets in flight came close to filling the congestion
+    /// window, which grows only then.
+    /// See <https://quiche.googlesource.com/quiche/+/ac027f3065b8dcdf268386040785a5dc759f79a9/quiche/quic/core/congestion_control/tcp_cubic_sender_bytes.cc>
+    fn is_cwnd_limited(&self, bytes_in_flight: u64) -> bool {
+        let cwnd = self.congestion.congestion_window();
+        cwnd.saturating_sub(bytes_in_flight) <= MAX_BURST_BYTES
+            || (self.congestion.in_slow_start() && bytes_in_flight > cwnd / 2)
+    }
+
     /// Detect acknowledged packets.
     fn detect_acked_packets(
         &mut self,
         ranges: &RangeSet,
         space: &mut PacketNumSpace,
-        newly_acked: &mut Vec<AckedPacket>,
+        prior_bytes_in_flight: u64,
+        newly_acked: &mut Vec<u64>,
         now: Instant,
     ) {
         let mut idx = 0;
@@ -368,10 +381,11 @@ impl Recovery {
                     && space.id != SpaceId::Handshake
                     && sent_pkt.time_lost.is_none()
                 {
+                    let app_limited = !self.is_cwnd_limited(prior_bytes_in_flight);
                     self.congestion.on_ack(
                         sent_pkt,
                         now,
-                        false,
+                        app_limited,
                         &self.rtt,
                         self.bytes_in_flight as u64,
                     );
@@ -389,11 +403,7 @@ impl Recovery {
                 self.stat_acked_event(1, sent_pkt.sent_size as u64);
 
                 space.acked.append(&mut sent_pkt.frames);
-                newly_acked.push(AckedPacket {
-                    pkt_num: sent_pkt.pkt_num,
-                    time_sent: sent_pkt.time_sent,
-                    rtt: now.saturating_duration_since(sent_pkt.time_sent),
-                });
+                newly_acked.push(sent_pkt.pkt_num);
 
                 // Process next sent packet.
                 idx += 1;
@@ -1151,8 +1161,9 @@ struct RecoveryMetrics {
 mod tests {
     use super::*;
     use crate::congestion_control::CongestionControlAlgorithm;
-    use crate::connection::space::RateSamplePacketState;
     use crate::ranges::RangeSet;
+    use std::collections::VecDeque;
+    use std::ops::Range;
     use std::time::Duration;
     use std::time::Instant;
 
@@ -1542,6 +1553,55 @@ mod tests {
     }
 
     #[test]
+    fn the_congestion_window_grows_by_a_segment_for_each_packet_only_while_it_is_used() -> Result<()>
+    {
+        const INITIAL_WINDOW: u64 = 32 * 1460;
+
+        for (packet_count, window) in [
+            (18, INITIAL_WINDOW),
+            (19, INITIAL_WINDOW + 1460),
+            (37, INITIAL_WINDOW + 32 * 1460),
+        ] {
+            let mut recovery = Recovery::new(&RecoveryConfig {
+                max_datagram_size: 1250,
+                congestion_control_algorithm: CongestionControlAlgorithm::Cubic,
+                initial_congestion_window: 32,
+                ..new_test_recovery_config()
+            });
+            let mut spaces = PacketNumSpaceMap::new();
+            let status = build_handshake_status(true);
+            let now = Instant::now();
+            for pkt_num in 0..packet_count {
+                recovery.on_packet_sent(
+                    new_test_sent_packet(pkt_num, 1250, now),
+                    SpaceId::Data,
+                    &mut spaces,
+                    status,
+                    now,
+                );
+            }
+
+            recovery.on_ack_received(
+                &generate_ack(vec![0..packet_count]),
+                0,
+                SpaceId::Data,
+                &mut spaces,
+                status,
+                #[cfg(feature = "qlog")]
+                None,
+                now + Duration::from_millis(50),
+            )?;
+
+            assert_eq!(
+                recovery.congestion.congestion_window(),
+                window,
+                "{packet_count} packets in flight"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn detect_acked_packets() -> Result<()> {
         let conf = new_test_recovery_config();
         let mut recovery = Recovery::new(&conf);
@@ -1559,10 +1619,11 @@ mod tests {
         // Packets with a higher number got acked in interleaved mode.
         // Fake receiving ACK.
         let ack = generate_ack(vec![500..550, 600..650, 700..750, 800..850, 900..950]);
-        let mut newly_acked_pkts = Vec::<AckedPacket>::new();
+        let mut newly_acked_pkts = Vec::new();
         recovery.detect_acked_packets(
             &ack,
             spaces.get_mut(SpaceId::Data).unwrap(),
+            0,
             &mut newly_acked_pkts,
             now,
         );
@@ -1575,6 +1636,7 @@ mod tests {
         recovery.detect_acked_packets(
             &ack,
             spaces.get_mut(SpaceId::Data).unwrap(),
+            0,
             &mut newly_acked_pkts,
             now,
         );
@@ -1603,6 +1665,7 @@ mod tests {
         recovery.detect_acked_packets(
             &ack,
             spaces.get_mut(SpaceId::Data).unwrap(),
+            0,
             &mut newly_acked_pkts,
             now,
         );
@@ -1616,6 +1679,7 @@ mod tests {
         recovery.detect_acked_packets(
             &ack,
             spaces.get_mut(SpaceId::Data).unwrap(),
+            0,
             &mut newly_acked_pkts,
             now,
         );
@@ -1629,6 +1693,7 @@ mod tests {
         recovery.detect_acked_packets(
             &ack,
             spaces.get_mut(SpaceId::Data).unwrap(),
+            0,
             &mut newly_acked_pkts,
             now,
         );

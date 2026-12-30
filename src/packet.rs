@@ -12,12 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fmt::Display;
-use std::net::IpAddr;
-use std::net::SocketAddr;
-use std::time;
-
-use bytes::Bytes;
 use bytes::BytesMut;
 use ring::aead;
 
@@ -31,8 +25,6 @@ use crate::codec::Encoder;
 use crate::connection::space::SpaceId;
 #[cfg(feature = "qlog")]
 use crate::qlog;
-use crate::ranges;
-use crate::tls;
 use crate::tls::Level;
 use crate::tls::Open;
 use crate::tls::Seal;
@@ -496,7 +488,6 @@ fn encrypt_header(
 /// The `payload_offset` is the offset of packet payload in `pkt_buf`.
 /// The `payload_len` is the length of pacekt payload (other than the value of Length field).
 /// The `pkt_num` is the decrypted and decoded packet number.
-#[allow(unexpected_cfgs)]
 pub(crate) fn decrypt_payload(
     pkt_buf: &mut [u8],
     payload_offset: usize,
@@ -657,48 +648,26 @@ pub(crate) fn encode_packet_num(pkt_num: u64, len: usize, mut buf: &mut [u8]) ->
 /// Return the length of encoded packet number.
 ///
 /// The `pkt_num` is the full packet number of the packet being sent.
-/// The `largest_acked` is the largest packet number that has been acknowledged
-/// by the peer in the current packet number space, if any.
-/// See RFC 9000 Section A.2 Sample Packet Number Encoding Algorithm
-pub(crate) fn packet_num_len(pkt_num: u64, largest_acked: Option<u64>) -> usize {
-    // The number of bits must be at least one more than the base-2 logarithm
-    // of the number of contiguous unacknowledged packet numbers, including the
-    // new packet
-    let num_unacked = if let Some(largest_acked) = largest_acked {
-        pkt_num.saturating_sub(largest_acked)
-    } else {
-        pkt_num.saturating_add(1)
-    };
-
-    let min_bits = u64::BITS - num_unacked.leading_zeros() + 1; // ceil(log(num_unacked, 2)) + 1
-    min_bits.div_ceil(8) as usize // ceil(min_bits / 8)
-}
-
-/// Encode a Version Negotiation packet to the given buffer
+/// The `least_awaited` is the smallest packet number the peer may still wait for.
+/// The `max_packets_in_flight` is the count of packets that fill the congestion window.
 ///
-/// The `scid` is the source CID of the Version Negotiation packet.
-/// The `dcid` is the destination CID of the Version Negotiation packet.
-pub fn version_negotiation(scid: &[u8], dcid: &[u8], mut buf: &mut [u8]) -> Result<usize> {
-    let len = buf.len();
-
-    let first = rand::random::<u8>() | HEADER_LONG_FORM_BIT;
-    buf.write_u8(first)?;
-
-    // A Version Negotiation packet is inherently not version specific. It will
-    // be identified as a Version Negotiation packet based on the Version field
-    // having a value of 0.
-    buf.write_u32(0)?;
-
-    buf.write_u8(dcid.len() as u8)?;
-    buf.write(dcid)?;
-    buf.write_u8(scid.len() as u8)?;
-    buf.write(scid)?;
-
-    // The remainder of the Version Negotiation packet is a list of 32-bit
-    // versions that the server supports
-    buf.write_u32(crate::QUIC_VERSION_V1)?;
-
-    Ok(len - buf.len())
+/// Chrome keeps room for four times the packets that are or may be under way and
+/// never writes three bytes.
+/// See <https://quiche.googlesource.com/quiche/+/ac027f3065b8dcdf268386040785a5dc759f79a9/quiche/quic/core/quic_packet_creator.cc>
+pub(crate) fn packet_num_len(
+    pkt_num: u64,
+    least_awaited: u64,
+    max_packets_in_flight: u64,
+) -> usize {
+    match pkt_num
+        .saturating_sub(least_awaited)
+        .max(max_packets_in_flight)
+        .saturating_mul(4)
+    {
+        ..0x100 => 1,
+        0x100..0x1_0000 => 2,
+        _ => 4,
+    }
 }
 
 /// Encode a Retry packet to the given buffer
@@ -706,6 +675,7 @@ pub fn version_negotiation(scid: &[u8], dcid: &[u8], mut buf: &mut [u8]) -> Resu
 /// The `scid` is the scid of Retry packet.
 /// The `dcid` is the scid of Retry packet.
 /// The `odcid` is the original dcid of the Initial packet.
+#[cfg(test)]
 pub fn retry(
     scid: &[u8],
     dcid: &[u8],
@@ -782,4 +752,36 @@ pub fn verify_retry_integrity_tag(buf: &mut [u8], odcid: &[u8], version: u32) ->
         .map_err(|_| Error::CryptoFail)?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_packet_number_takes_the_bytes_chrome_gives_it() {
+        for (pkt_num, least_awaited, max_packets_in_flight, length) in [
+            (1, 1, 37, 1),
+            (64, 1, 37, 1),
+            (65, 1, 37, 2),
+            (1000, 1000, 63, 1),
+            (1000, 1000, 64, 2),
+            (16_384, 1, 37, 2),
+            (16_385, 1, 37, 4),
+        ] {
+            assert_eq!(
+                packet_num_len(pkt_num, least_awaited, max_packets_in_flight),
+                length,
+                "{pkt_num} while {least_awaited} is awaited"
+            );
+            assert_eq!(
+                decode_packet_num(
+                    least_awaited - 1,
+                    pkt_num & ((1 << (length * 8)) - 1),
+                    length
+                ),
+                pkt_num
+            );
+        }
+    }
 }

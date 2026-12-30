@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::codec::Decoder;
 use crate::codec::Encoder;
 use crate::h3::Http3Error;
 use crate::h3::Result;

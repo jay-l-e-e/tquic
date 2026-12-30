@@ -13,8 +13,8 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::VecDeque;
-use std::collections::hash_map;
 use std::convert::TryFrom;
 use std::sync::Arc;
 
@@ -23,21 +23,21 @@ use bytes::BytesMut;
 use log::*;
 use rand::RngCore;
 
-use super::Header;
 use super::frame;
 use super::qpack;
 use super::stream;
 use crate::codec;
-use crate::codec::Decoder;
 use crate::codec::Encoder;
 use crate::connection::Connection;
 use crate::connection::stream::StreamIdHashMap;
+use crate::h3::Header;
 use crate::h3::Http3Config;
 use crate::h3::Http3Error;
 use crate::h3::Http3Event;
 use crate::h3::Http3Handler;
 use crate::h3::NameValue;
 use crate::h3::Result;
+use stream::BlockedHead;
 use stream::Http3Stream;
 use stream::Http3StreamState;
 use stream::Http3StreamType;
@@ -59,10 +59,17 @@ const PRIORITY_URGENCY_OFFSET: u8 = 124;
 
 const GREASE_FRAME_PAYLOAD_LENGTH_LIMIT: u32 = 4;
 
-const QPACK_STREAM_READ_BUFFER_SIZE: usize = 4096;
+const STREAM_READ_BUFFER_SIZE: usize = 4096;
+
+/// The fields of a connection that Chrome refuses in a head.
+const CONNECTION_HEADER_NAMES: [&[u8]; 4] = [
+    b"connection",
+    b"keep-alive",
+    b"proxy-connection",
+    b"transfer-encoding",
+];
 
 const INITIAL_UNI_STREAM_ID_CLIENT: u64 = 0x2;
-const INITIAL_UNI_STREAM_ID_SERVER: u64 = 0x3;
 
 /// An HTTP/3 connection.
 pub struct Http3Connection {
@@ -105,14 +112,6 @@ pub struct Http3Connection {
     /// The ID of the GOAWAY frame received from the peer.
     peer_goaway_id: Option<u64>,
 
-    /// The maximum push ID that the server can use in PUSH_PROMISE and CANCEL_PUSH frames.
-    //  RFC9114 7.2.7 MAX_PUSH_ID
-    //  The maximum push ID is unset when an HTTP/3 connection is created, meaning that a
-    //  server cannot push until it receives a MAX_PUSH_ID frame. A client that wishes to
-    //  manage the number of promised server pushes can increase the maximum push ID by
-    //  sending MAX_PUSH_ID frames as the server fulfills or cancels server pushes.
-    max_push_id: Option<u64>,
-
     /// Used to communicate with the application code.
     handler: Option<Arc<dyn Http3Handler>>,
 
@@ -140,15 +139,7 @@ impl Http3Connection {
                 raw: Default::default(),
             },
 
-            peer_settings: Http3Settings {
-                max_field_section_size: None,
-                qpack_max_table_capacity: None,
-                qpack_blocked_streams: None,
-                connect_protocol_enabled: None,
-                is_datagram_enabled: false,
-                is_grease_enabled: false,
-                raw: Default::default(),
-            },
+            peer_settings: Http3Settings::default(),
 
             qpack_encoder: qpack::QpackEncoder::new(),
             qpack_decoder: qpack::QpackDecoder::with_maximum_capacity(
@@ -173,8 +164,6 @@ impl Http3Connection {
 
             local_goaway_id: None,
             peer_goaway_id: None,
-
-            max_push_id: None,
 
             handler: None,
 
@@ -212,33 +201,11 @@ impl Http3Connection {
         // Initiate all HTTP/3 critical streams, including the control stream and QPACK encoder/decoder streams.
         http3_conn.open_critical_streams(conn)?;
 
-        Ok(http3_conn)
-    }
-
-    /// Return a mutable reference to the stream with the given ID if it exists,
-    /// or try to create a new one with given paras otherwise.
-    fn get_or_create(&mut self, stream_id: u64, local: bool) -> Result<&mut Http3Stream> {
-        match self.streams.entry(stream_id) {
-            // 1. Stream doesn't exist, try to create it.
-            hash_map::Entry::Vacant(v) => {
-                // RFC9114 6.1. Bidirectional Streams
-                // HTTP/3 does not use server-initiated bidirectional streams, though
-                // an extension could define a use for these streams. Clients MUST treat
-                // receipt of a server-initiated bidirectional stream as a connection
-                // error of type H3_STREAM_CREATION_ERROR unless such an extension has
-                // been negotiated.
-                if crate::stream::is_bidi(stream_id) && !local {
-                    Err(Http3Error::StreamCreationError)
-                } else {
-                    trace!("{} create new stream {}", self.trace_id, stream_id);
-                    // Create a new HTTP/3 stream and insert it into streams map.
-                    Ok(v.insert(Http3Stream::new(stream_id, local)))
-                }
-            }
-
-            // 2.Stream already exists.
-            hash_map::Entry::Occupied(v) => Ok(v.into_mut()),
+        if let Some(settings) = conn.early_data_settings() {
+            http3_conn.apply_peer_settings(Http3Settings::from_peer(settings.to_vec()))?;
         }
+
+        Ok(http3_conn)
     }
 
     /// Update next request stream ID.
@@ -290,7 +257,7 @@ impl Http3Connection {
         conn.stream_new(stream_id, priority.map_to_quic(), priority.incremental)?;
 
         // Create a new HTTP/3 request stream and insert it into streams map.
-        let mut stream = Http3Stream::new(stream_id, true);
+        let mut stream = Http3Stream::new(stream_id);
         stream.mark_priority_initialized();
         self.streams.insert(stream_id, stream);
 
@@ -341,12 +308,13 @@ impl Http3Connection {
     /// Destroy the given stream.
     pub fn stream_destroy(&mut self, stream_id: u64) {
         trace!("{} destroy stream {}", self.trace_id, stream_id);
-        if let Some((header_block, _)) = self
+        if let Some(section) = self
             .streams
             .remove(&stream_id)
-            .and_then(|mut stream| stream.take_header_block())
+            .and_then(|mut stream| stream.take_blocked_head())
+            .and_then(|head| head.unsent_section)
         {
-            self.qpack_encoder.cancel_section(stream_id, &header_block);
+            self.qpack_encoder.cancel_section(stream_id, &section);
         }
         self.blocked_field_sections.remove(&stream_id);
     }
@@ -375,24 +343,8 @@ impl Http3Connection {
         stream_id: u64,
         headers: &[T],
     ) -> Result<Bytes> {
-        // RFC9114: The default value of max_field_section_size is unlimited.
-        let max_field_section_size = self
-            .peer_settings
-            .max_field_section_size
-            .unwrap_or(u64::MAX);
-
-        // RFC9114 4.2.2 Header Size Constraints
-        // The size of a field list is calculated based on the uncompressed size of fields,
-        // including the length of the name and value in bytes plus an overhead of 32 bytes
-        // for each field.
-        let headers_size = headers.iter().fold(0, |header_size, h| {
-            header_size + h.value().len() + h.name().len() + 32
-        });
-
-        if headers_size as u64 > max_field_section_size {
-            return Err(Http3Error::ExcessiveLoad);
-        }
-
+        // RFC 9114 lets a server name the largest section it takes, Chrome sends larger ones too.
+        // https://quiche.googlesource.com/quiche/+/ac027f3065b8dcdf268386040785a5dc759f79a9/quiche/quic/core/http/quic_spdy_session.cc
         match self.qpack_encoder.encode(stream_id, headers) {
             Ok(header_block) => Ok(Bytes::from(header_block)),
             Err(_) => Err(Http3Error::InternalError),
@@ -408,45 +360,46 @@ impl Http3Connection {
         fin: bool,
     ) -> Result<()> {
         // HEADER_FRAME_TYPE(1Bytes) + header_block_len(1~8Bytes) <= 9Bytes.
-        let mut bytes = BytesMut::zeroed(10);
-        let mut b = bytes.as_mut();
-
-        let header_block_len = header_block.len();
+        let mut frame = BytesMut::zeroed(10);
+        let mut b = frame.as_mut();
         let mut frame_header_len = b.write_varint(frame::HEADERS_FRAME_TYPE)?;
-        frame_header_len += b.write_varint(header_block_len as u64)?;
+        frame_header_len += b.write_varint(header_block.len() as u64)?;
 
-        // We don't want to write headers multiple times, so we need to make sure
-        // the stream has enough capacity to write the entire HEADERS frame.
-        match conn.stream_writable(stream_id, frame_header_len + header_block_len) {
-            Ok(true) => (),
-            Ok(false) => {
-                info!(
-                    "{:?} stream {} send frame HEADERS len {} fin {} blocked, capacity {}",
-                    conn.trace_id(),
-                    stream_id,
-                    frame_header_len + header_block_len,
-                    fin,
-                    conn.stream_capacity(stream_id).unwrap_or(0)
-                );
+        frame.truncate(frame_header_len);
+        frame.extend_from_slice(&header_block);
 
-                // Register want write event to quic transport.
-                let _ = conn.stream_want_write(stream_id, true);
+        self.send_head(
+            conn,
+            stream_id,
+            BlockedHead {
+                unsent_section: Some(header_block),
+                frame: frame.freeze(),
+                fin,
+            },
+        )
+    }
 
-                let stream = self.streams.get_mut(&stream_id).unwrap();
-                // If there are not enough capacity to write the header_block fully,
-                // buffer it and write it again when the stream has enough capacity.
-                // We cache the header_block in http/3 stack, eliminating the need for
-                // the upper application to cache it.
-                stream.set_header_block(Some((header_block, fin)));
+    /// Write what is left of a HEADERS frame, as far as flow control allows, and buffer the rest.
+    fn send_head(
+        &mut self,
+        conn: &mut Connection,
+        stream_id: u64,
+        head: BlockedHead,
+    ) -> Result<()> {
+        let BlockedHead {
+            unsent_section,
+            frame,
+            fin,
+        } = head;
+        let written = match conn.stream_write(stream_id, frame.clone(), fin) {
+            Ok(written) => written,
+            Err(crate::Error::Done) => 0,
 
-                // Here we return `Http3Error::StreamBlocked` to the upper application,
-                // so that the upper application can know that the stream is blocked by
-                // flow control, and then the upper application can choose to wait for
-                // the stream to be writable or do other appropriate actions.
-                return Err(Http3Error::StreamBlocked);
-            }
             Err(e) => {
-                self.qpack_encoder.cancel_section(stream_id, &header_block);
+                if let Some(section) = unsent_section {
+                    self.qpack_encoder.cancel_section(stream_id, &section);
+                }
+
                 if conn.stream_finished(stream_id) {
                     self.stream_destroy(stream_id);
                 }
@@ -455,28 +408,30 @@ impl Http3Connection {
             }
         };
 
-        // Write HEADERS frame header.
-        bytes.truncate(frame_header_len);
-        if let Err(e) = conn.stream_write(stream_id, bytes.freeze(), false) {
-            self.qpack_encoder.cancel_section(stream_id, &header_block);
-            return Err(e.into());
-        }
-        // Write HEADERS frame payload.
-        conn.stream_write(stream_id, header_block, fin)?;
-
         trace!(
-            "{:?} stream {} send frame HEADERS len {} fin {}",
+            "{:?} stream {} send frame HEADERS written {} of {} fin {}",
             conn.trace_id(),
             stream_id,
-            header_block_len,
+            written,
+            frame.len(),
             fin
         );
 
-        if let Some(stream) = self.streams.get_mut(&stream_id) {
-            // Current headers have been written to quic stream buffer,
-            // if there is cached header_block, we should remove it.
-            let _ = stream.take_header_block();
+        if written < frame.len() {
+            if let Some(stream) = self.streams.get_mut(&stream_id) {
+                stream.set_blocked_head(BlockedHead {
+                    unsent_section: unsent_section.filter(|_| written == 0),
+                    frame: frame.slice(written..),
+                    fin,
+                });
+            }
 
+            // The upper application learns that the stream is blocked by flow control and waits
+            // for it to become writable.
+            return Err(Http3Error::StreamBlocked);
+        }
+
+        if let Some(stream) = self.streams.get_mut(&stream_id) {
             // Mark stream has been initialized locally.
             stream.mark_local_initialized();
 
@@ -548,10 +503,10 @@ impl Http3Connection {
             .get_mut(&stream_id)
             .ok_or(Http3Error::FrameUnexpected)?;
 
-        if let Some((header_block, write_fin)) = stream.take_header_block() {
+        if let Some(mut head) = stream.take_blocked_head() {
             // We should update fin flag if the application send empty body with fin.
-            let write_fin = write_fin || (fin && body.is_empty());
-            self.send_header_block(conn, stream_id, header_block, write_fin)?;
+            head.fin |= fin && body.is_empty();
+            self.send_head(conn, stream_id, head)?;
 
             // Here we return `Http3Error::NoError` to the upper application,
             // so that the upper application can know that the header_block has
@@ -811,14 +766,6 @@ impl Http3Connection {
         conn.stream_write(local_control_stream_id, bytes.freeze(), false)?;
 
         Ok(())
-    }
-
-    /// Take the last PRIORITY_UPDATE for the specified prioritized element ID.
-    pub fn take_priority_update(&mut self, prioritized_element_id: u64) -> Result<Vec<u8>> {
-        match self.streams.get_mut(&prioritized_element_id) {
-            Some(stream) => stream.take_priority_update().ok_or(Http3Error::Done),
-            None => Err(Http3Error::Done),
-        }
     }
 
     /// Send GOAWAY frame with the given stream ID to close the connection gracefully.
@@ -1187,12 +1134,10 @@ impl Http3Connection {
         &mut self,
         conn: &mut Connection,
         stream_id: u64,
-        required_insert_count: u64,
+        error: Http3Error,
     ) -> Result<(u64, Http3Event)> {
-        let error_code = Http3Error::ExcessiveLoad.to_wire();
+        let error_code = error.to_wire();
 
-        self.qpack_decoder
-            .finish_section(stream_id, required_insert_count)?;
         self.flush_qpack_decoder_instructions(conn)?;
         self.stream_close_with_error(conn, stream_id, error_code)?;
 
@@ -1279,20 +1224,50 @@ impl Http3Connection {
             .max_field_section_size
             .unwrap_or(u64::MAX);
 
-        let headers = match self
+        let (headers, is_within_limit) = match self
             .qpack_decoder
             .decode(field_section, max_field_section_size)
-            .and_then(|(headers, _)| {
+            .and_then(|section| {
                 self.qpack_decoder
                     .finish_section(stream_id, required_insert_count)?;
-                Ok(headers)
+                Ok(section)
             }) {
-            Ok(headers) => headers,
-            Err(Http3Error::ExcessiveLoad) => {
-                return self.refuse_field_section(conn, stream_id, required_insert_count);
-            }
+            Ok(section) => section,
             Err(e) => return self.fail_field_section(conn, stream_id, e),
         };
+        let stream = self.streams.get_mut(&stream_id).ok_or(Http3Error::Done)?;
+
+        // Chrome closes the connection over malformed trailers, and resets only the stream of a
+        // malformed head.
+        // https://quiche.googlesource.com/quiche/+/ac027f3065b8dcdf268386040785a5dc759f79a9/quiche/quic/core/http/quic_spdy_stream.cc
+        if stream.is_trailer_next() {
+            if !check_trailers(&headers) {
+                conn.close(
+                    false,
+                    crate::Error::InternalError.to_wire(),
+                    b"malformed trailers",
+                )?;
+                return Err(Http3Error::MessageError);
+            }
+
+            stream.mark_head_read();
+        } else if is_within_limit {
+            match read_head_status(&headers) {
+                None => {
+                    return self.refuse_field_section(
+                        conn,
+                        stream_id,
+                        Http3Error::GeneralProtocolError,
+                    );
+                }
+                Some(100..200) => (),
+                Some(_) => stream.mark_head_read(),
+            }
+        }
+
+        if !is_within_limit {
+            return self.refuse_field_section(conn, stream_id, Http3Error::ExcessiveLoad);
+        }
 
         self.flush_qpack_decoder_instructions(conn)?;
 
@@ -1311,13 +1286,11 @@ impl Http3Connection {
         stream_id: u64,
         field_section: Vec<u8>,
     ) -> Result<(u64, Http3Event)> {
-        let required_insert_count = match self
-            .qpack_decoder
-            .read_required_insert_count(&field_section)
-        {
-            Ok(count) => count,
-            Err(e) => return self.fail_field_section(conn, stream_id, e),
-        };
+        let (required_insert_count, _, prefix_length) =
+            match self.qpack_decoder.decode_prefix(&field_section) {
+                Ok(prefix) => prefix,
+                Err(e) => return self.fail_field_section(conn, stream_id, e),
+            };
 
         if required_insert_count <= self.qpack_decoder.inserted_count() {
             return self.decode_field_section(
@@ -1333,7 +1306,16 @@ impl Http3Connection {
             .qpack_blocked_streams
             .unwrap_or_default();
 
-        if self.blocked_field_sections.len() as u64 >= blocked_streams_limit {
+        // Chrome buffers no more of a blocked section than a decoded one may hold.
+        // https://quiche.googlesource.com/quiche/+/ac027f3065b8dcdf268386040785a5dc759f79a9/quiche/quic/core/qpack/qpack_progressive_decoder.cc
+        let buffered_length = (field_section.len() - prefix_length) as u64;
+
+        if self.blocked_field_sections.len() as u64 >= blocked_streams_limit
+            || self
+                .local_settings
+                .max_field_section_size
+                .is_some_and(|limit| buffered_length > limit)
+        {
             return self.fail_field_section(conn, stream_id, Http3Error::QpackDecompressionFailed);
         }
 
@@ -1402,7 +1384,7 @@ impl Http3Connection {
         if !id.is_multiple_of(4) {
             conn.close(
                 true,
-                Http3Error::FrameUnexpected.to_wire(),
+                Http3Error::IdError.to_wire(),
                 b"client received GOAWAY on non-request stream",
             )?;
 
@@ -1435,102 +1417,105 @@ impl Http3Connection {
         }
 
         self.peer_goaway_id = Some(id);
+        conn.mark_peer_going_away();
         Ok((id, Http3Event::GoAway))
-    }
-
-    /// Receive an HTTP/3 MAX_PUSH_ID frame from the peer.
-    fn on_max_push_id_frame_received(
-        &mut self,
-        conn: &mut Connection,
-        _stream_id: u64,
-    ) -> Result<(u64, Http3Event)> {
-        conn.close(
-            true,
-            Http3Error::FrameUnexpected.to_wire(),
-            b"MAX_PUSH_ID received by client",
-        )?;
-
-        Err(Http3Error::FrameUnexpected)
-    }
-
-    /// Receive an HTTP/3 PUSH_PROMISE frame from the peer.
-    fn on_push_promise_frame_received(
-        &mut self,
-        conn: &mut Connection,
-        stream_id: u64,
-        push_id: u64,
-        _field_section: Vec<u8>,
-    ) -> Result<(u64, Http3Event)> {
-        // The PUSH_PROMISE frame (type=0x05) is used to carry a promised request header section
-        // from server to client on a request stream.
-        if !stream_id.is_multiple_of(4) {
-            conn.close(
-                true,
-                Http3Error::FrameUnexpected.to_wire(),
-                b"PUSH_PROMISE received on non-request stream",
-            )?;
-
-            return Err(Http3Error::FrameUnexpected);
-        }
-
-        // A server MUST NOT use a push ID that is larger than the client has provided in a
-        // MAX_PUSH_ID frame (Section 7.2.7). A client MUST treat receipt of a PUSH_PROMISE
-        // frame that contains a larger push ID than the client has advertised as a connection
-        // error of H3_ID_ERROR.
-        if Some(push_id) > self.max_push_id {
-            conn.close(
-                true,
-                Http3Error::IdError.to_wire(),
-                b"PUSH_PROMISE uses a larger push ID than the client has advertised",
-            )?;
-
-            return Err(Http3Error::IdError);
-        }
-
-        // Ignore the PUSH_PROMISE field_section temporarily.
-        Err(Http3Error::Done)
-    }
-
-    /// Receive an HTTP/3 CANCEL_PUSH frame from the peer.
-    fn on_cancel_push_frame_received(
-        &mut self,
-        _conn: &mut Connection,
-        _stream_id: u64,
-        _push_id: u64,
-    ) -> Result<(u64, Http3Event)> {
-        // Ignore CANCEL_PUSH frame temporarily.
-        Err(Http3Error::Done)
     }
 
     /// Receive an HTTP/3 PRIORITY_UPDATE frame for request stream from the peer.
     fn on_priority_update_request_frame_received(
         &mut self,
         conn: &mut Connection,
-        _stream_id: u64,
+        priority_field_value: &[u8],
     ) -> Result<(u64, Http3Event)> {
-        conn.close(
-            true,
-            Http3Error::FrameUnexpected.to_wire(),
-            b"client received PRIORITY_UPDATE",
-        )?;
+        // RFC 9218 forbids the frame to a server, Chrome only wants to be able to read it.
+        // https://quiche.googlesource.com/quiche/+/ac027f3065b8dcdf268386040785a5dc759f79a9/quiche/quic/core/http/quic_receive_control_stream.cc
+        if sfv::Parser::new(priority_field_value)
+            .parse::<sfv::Dictionary>()
+            .is_err()
+        {
+            conn.close(
+                true,
+                Http3Error::GeneralProtocolError.to_wire(),
+                b"invalid PRIORITY_UPDATE",
+            )?;
 
-        Err(Http3Error::FrameUnexpected)
+            return Err(Http3Error::GeneralProtocolError);
+        }
+
+        Err(Http3Error::Done)
     }
 
-    /// Receive an HTTP/3 PRIORITY_UPDATE frame for push stream from the peer.
-    fn on_priority_update_push_frame_received(
+    /// Receive an HTTP/3 SETTINGS frame from the peer.
+    fn on_settings_frame_received(
         &mut self,
         conn: &mut Connection,
-        _stream_id: u64,
-        _prioritized_element_id: u64,
-    ) -> Result<(u64, Http3Event)> {
-        conn.close(
-            true,
-            Http3Error::FrameUnexpected.to_wire(),
-            b"client received PRIORITY_UPDATE",
-        )?;
+        raw: Vec<(u64, u64)>,
+    ) -> Result<()> {
+        let settings = Http3Settings::from_peer(raw.clone());
+        let used = &self.peer_settings;
+        let is_rejected = conn.check_early_data_rejected();
 
-        Err(Http3Error::FrameUnexpected)
+        // Chrome refuses a server that takes back a setting early data was sent with. The fault
+        // is the server's only if it accepted the early data.
+        // https://quiche.googlesource.com/quiche/+/ac027f3065b8dcdf268386040785a5dc759f79a9/quiche/quic/core/http/quic_spdy_client_session_base.cc
+        // https://quiche.googlesource.com/quiche/+/ac027f3065b8dcdf268386040785a5dc759f79a9/quiche/quic/core/http/quic_spdy_session.cc
+        let check_taken_back = |used: Option<u64>, received: Option<u64>, default: u64| {
+            used.is_some_and(|used| {
+                used != default && received.map_or(!is_rejected, |value| value < used)
+            })
+        };
+        let is_taken_back = check_taken_back(
+            used.max_field_section_size,
+            settings.max_field_section_size,
+            u64::MAX,
+        ) || check_taken_back(
+            used.qpack_blocked_streams,
+            settings.qpack_blocked_streams,
+            0,
+        ) || check_taken_back(
+            used.qpack_max_table_capacity,
+            settings.qpack_max_table_capacity,
+            0,
+        );
+        // The capacity of the QPACK table is the only one that may not grow either.
+        let is_capacity_raised = used.qpack_max_table_capacity.is_some_and(|used| used != 0)
+            && settings.qpack_max_table_capacity > used.qpack_max_table_capacity;
+
+        if is_taken_back || is_capacity_raised {
+            conn.close(
+                !is_rejected,
+                match is_rejected {
+                    true => crate::Error::InternalError.to_wire(),
+                    false => Http3Error::SettingsError.to_wire(),
+                },
+                b"settings of early data changed",
+            )?;
+
+            return Err(Http3Error::SettingsError);
+        }
+
+        conn.set_peer_settings(raw);
+        self.apply_peer_settings(settings)
+    }
+
+    fn apply_peer_settings(&mut self, settings: Http3Settings) -> Result<()> {
+        if let Some(maximum_capacity) = settings.qpack_max_table_capacity {
+            self.qpack_encoder.update_capacity(
+                maximum_capacity,
+                self.local_settings
+                    .qpack_max_table_capacity
+                    .unwrap_or_default(),
+            )?;
+        }
+
+        if let Some(maximum_blocked_streams) = settings.qpack_blocked_streams {
+            self.qpack_encoder
+                .update_blocked_streams(maximum_blocked_streams);
+        }
+
+        self.peer_settings = settings;
+
+        Ok(())
     }
 
     /// Process an HTTP/3 frame received from the peer.
@@ -1550,37 +1535,8 @@ impl Http3Connection {
         );
 
         match frame {
-            frame::Http3Frame::Settings {
-                max_field_section_size,
-                qpack_max_table_capacity,
-                qpack_blocked_streams,
-                connect_protocol_enabled,
-                raw,
-                ..
-            } => {
-                self.peer_settings = Http3Settings {
-                    max_field_section_size,
-                    qpack_max_table_capacity,
-                    qpack_blocked_streams,
-                    connect_protocol_enabled,
-                    is_datagram_enabled: false,
-                    is_grease_enabled: false,
-                    raw,
-                };
-
-                if let Some(maximum_capacity) = qpack_max_table_capacity {
-                    self.qpack_encoder.update_capacity(
-                        maximum_capacity,
-                        self.local_settings
-                            .qpack_max_table_capacity
-                            .unwrap_or_default(),
-                    )?;
-                }
-
-                if let Some(maximum_blocked_streams) = qpack_blocked_streams {
-                    self.qpack_encoder
-                        .update_blocked_streams(maximum_blocked_streams);
-                }
+            frame::Http3Frame::Settings { raw, .. } => {
+                self.on_settings_frame_received(conn, raw.unwrap_or_default())?;
             }
 
             frame::Http3Frame::Headers { field_section } => {
@@ -1595,39 +1551,11 @@ impl Http3Connection {
                 return self.on_goaway_frame_received(conn, stream_id, id);
             }
 
-            frame::Http3Frame::MaxPushId { .. } => {
-                return self.on_max_push_id_frame_received(conn, stream_id);
-            }
-
-            frame::Http3Frame::PushPromise {
-                push_id,
-                field_section,
-            } => {
-                return self.on_push_promise_frame_received(
-                    conn,
-                    stream_id,
-                    push_id,
-                    field_section,
-                );
-            }
-
-            frame::Http3Frame::CancelPush { push_id } => {
-                return self.on_cancel_push_frame_received(conn, stream_id, push_id);
-            }
-
-            frame::Http3Frame::PriorityUpdateRequest { .. } => {
-                return self.on_priority_update_request_frame_received(conn, stream_id);
-            }
-
-            frame::Http3Frame::PriorityUpdatePush {
-                prioritized_element_id,
+            frame::Http3Frame::PriorityUpdateRequest {
+                priority_field_value,
                 ..
             } => {
-                return self.on_priority_update_push_frame_received(
-                    conn,
-                    stream_id,
-                    prioritized_element_id,
-                );
+                return self.on_priority_update_request_frame_received(conn, &priority_field_value);
             }
 
             frame::Http3Frame::Unknown { .. } => (),
@@ -1643,7 +1571,7 @@ impl Http3Connection {
         stream_id: u64,
     ) -> Result<(u64, Http3Event)> {
         let is_encoder_stream = self.peer_qpack_streams.encoder_stream_id == Some(stream_id);
-        let mut buffer = [0; QPACK_STREAM_READ_BUFFER_SIZE];
+        let mut buffer = [0; STREAM_READ_BUFFER_SIZE];
 
         loop {
             let (read, _) = conn.stream_read(stream_id, &mut buffer)?;
@@ -1693,6 +1621,10 @@ impl Http3Connection {
                         Err(Http3Error::Done) => (),
                         Err(e) => return Err(e),
                     };
+                }
+
+                Http3StreamState::Skip => {
+                    stream.read_data_from_quic(conn, &mut [0; STREAM_READ_BUFFER_SIZE])?;
                 }
 
                 _ => unreachable!(),
@@ -1747,8 +1679,13 @@ impl Http3Connection {
 
         // Stream's type still unknown, try to parse it first.
         if stream.state() == Http3StreamState::StreamType {
+            let is_ended = conn.stream_fin_behind_start(stream_id);
             let stream_type = stream.parse_uni_stream_type(conn)?;
             self.process_new_uni_stream(conn, stream_id, stream_type)?;
+
+            if is_ended && !matches!(stream_type, Http3StreamType::Unknown(_)) {
+                return self.fail_critical_stream(conn, stream_id, false);
+            }
         }
 
         let stream = self.streams.get(&stream_id).unwrap();
@@ -1757,8 +1694,6 @@ impl Http3Connection {
                 return self.process_readable_control_stream(conn, stream_id);
             }
 
-            // Actually, Encoder and Decoder have different parsing instruction formats,
-            // but since we don't support dynamic table, we handle them here.
             Http3StreamType::QpackEncoder | Http3StreamType::QpackDecoder => {
                 return self.process_readable_qpack_stream(conn, stream_id);
             }
@@ -1792,6 +1727,10 @@ impl Http3Connection {
         // again in inner block.
         while let Some(stream) = self.streams.get_mut(&stream_id) {
             if self.blocked_field_sections.contains_key(&stream_id) {
+                if conn.stream_reset_received(stream_id) {
+                    conn.stream_read(stream_id, &mut [])?;
+                }
+
                 break;
             }
 
@@ -1839,6 +1778,29 @@ impl Http3Connection {
                     return Ok((stream_id, Http3Event::Data));
                 }
 
+                Http3StreamState::Skip => {
+                    // Only trigger events when polling is true.
+                    if !polling {
+                        break;
+                    }
+
+                    stream.read_data_from_quic(conn, &mut [0; STREAM_READ_BUFFER_SIZE])?;
+
+                    // Chrome reads a head of any length to its end before it refuses it.
+                    if stream.is_head_skipped() {
+                        self.qpack_decoder.finish_section(stream_id, 0)?;
+                        return self.refuse_field_section(
+                            conn,
+                            stream_id,
+                            Http3Error::ExcessiveLoad,
+                        );
+                    }
+
+                    if conn.stream_finished(stream_id) {
+                        break;
+                    }
+                }
+
                 Http3StreamState::ReadFinished => break,
 
                 _ => unreachable!(),
@@ -1858,17 +1820,11 @@ impl Http3Connection {
         stream_id: u64,
         polling: bool,
     ) -> Result<(u64, Http3Event)> {
-        // If the stream doesn't exist, try to create it.
-        if let Err(e) = self.get_or_create(stream_id, false) {
-            trace!(
-                "{:?} get_or_create stream {} failed, error: {:?}",
-                conn.trace_id(),
-                stream_id,
-                e
-            );
-            conn.close(true, e.to_wire(), b"")?;
-            return Err(e);
-        };
+        // If the stream doesn't exist, create it. The transport lets no bidirectional stream of
+        // the server through to here.
+        self.streams
+            .entry(stream_id)
+            .or_insert_with(|| Http3Stream::new(stream_id));
 
         match crate::stream::is_bidi(stream_id) {
             false => self.process_readable_uni_stream(conn, stream_id),
@@ -1913,19 +1869,37 @@ impl Http3Connection {
         // RFC9204 4.2. Encoder and Decoder Streams
         // The sender MUST NOT close either of these streams, and the receiver MUST NOT request that the sender close either of these streams.
         // Closure of either unidirectional stream type MUST be treated as a connection error of type H3_CLOSED_CRITICAL_STREAM.
-        if conn.stream_finished(stream_id) {
-            error!("{:?} critical stream {} closed", conn.trace_id(), stream_id);
+        //
+        // Chrome sends that code for a reset only. A FIN is PROTOCOL_VIOLATION to it, or nothing
+        // when the FIN was there before Chrome knew the type of the stream.
+        // https://quiche.googlesource.com/quiche/+/ac027f3065b8dcdf268386040785a5dc759f79a9/quiche/quic/core/quic_stream.cc
+        let is_reset = conn.stream_reset_received(stream_id);
 
-            conn.close(
-                true,
-                Http3Error::ClosedCriticalStream.to_wire(),
-                b"closed critical stream",
-            )?;
-
-            return Err(Http3Error::ClosedCriticalStream);
+        if is_reset || conn.stream_fin_behind_start(stream_id) {
+            self.fail_critical_stream(conn, stream_id, is_reset)?;
         }
 
         Ok(())
+    }
+
+    fn fail_critical_stream(
+        &mut self,
+        conn: &mut Connection,
+        stream_id: u64,
+        is_reset: bool,
+    ) -> Result<(u64, Http3Event)> {
+        error!("{:?} critical stream {} closed", conn.trace_id(), stream_id);
+
+        conn.close(
+            is_reset,
+            match is_reset {
+                true => Http3Error::ClosedCriticalStream.to_wire(),
+                false => crate::Error::ProtocolViolation.to_wire(),
+            },
+            b"closed critical stream",
+        )?;
+
+        Err(Http3Error::ClosedCriticalStream)
     }
 
     /// Process critical stream, maybe control, QPACK encoder or decoder stream.
@@ -1981,9 +1955,21 @@ impl Http3Connection {
                 Ok(v) => Some(v),
                 // May have received an empty FIN.
                 Err(Http3Error::Done) => None,
+                // A stream the server gave up before its type arrived is of no concern to anyone.
+                Err(Http3Error::TransportError(crate::Error::StreamReset(_)))
+                    if !crate::stream::is_bidi(stream_id) =>
+                {
+                    None
+                }
                 // If the stream was reset, return a Reset event early, to avoid return a Finished event later.
                 Err(Http3Error::TransportError(crate::Error::StreamReset(e))) => {
-                    self.cancel_field_section(conn, stream_id)?;
+                    // Chrome cancels the field section only of a stream whose end it has not seen.
+                    // https://quiche.googlesource.com/quiche/+/ac027f3065b8dcdf268386040785a5dc759f79a9/quiche/quic/core/http/quic_spdy_stream.cc
+                    if conn.stream_fin_received(stream_id) {
+                        self.blocked_field_sections.remove(&stream_id);
+                    } else {
+                        self.cancel_field_section(conn, stream_id)?;
+                    }
                     return Ok((stream_id, Http3Event::Reset(e)));
                 }
                 Err(e) => return Err(e),
@@ -2095,13 +2081,6 @@ impl Http3Connection {
                     self.handler.as_ref().unwrap().on_stream_reset(stream_id, e);
                 }
 
-                Ok((stream_id, Http3Event::PriorityUpdate)) => {
-                    self.handler
-                        .as_ref()
-                        .unwrap()
-                        .on_stream_priority_update(stream_id);
-                }
-
                 Ok((stream_id, Http3Event::GoAway)) => {
                     self.handler.as_ref().unwrap().on_conn_goaway(stream_id);
                 }
@@ -2121,7 +2100,62 @@ impl Http3Connection {
     }
 }
 
+/// Read the status of a head, unless it is one that Chrome refuses.
+// https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.104/net/quic/quic_chromium_client_stream.cc
+// https://quiche.googlesource.com/quiche/+/ac027f3065b8dcdf268386040785a5dc759f79a9/quiche/quic/core/http/quic_spdy_stream.cc
+// https://quiche.googlesource.com/quiche/+/ac027f3065b8dcdf268386040785a5dc759f79a9/quiche/quic/core/http/spdy_utils.cc
+pub(crate) fn read_head_status(headers: &[Header]) -> Option<u16> {
+    let read_values = |name: &'static [u8]| {
+        headers
+            .iter()
+            .filter(move |header| header.name() == name)
+            .map(|header| header.value())
+    };
+    let are_fields_valid = headers.iter().all(|header| {
+        let name = header.name();
+        let letters = name.strip_prefix(b":").unwrap_or(name);
+
+        !name.is_empty()
+            && letters.iter().all(|byte| {
+                byte.is_ascii_lowercase()
+                    || byte.is_ascii_digit()
+                    || b"!#$%&'*+-.^_`|~".contains(byte)
+            })
+            && !CONNECTION_HEADER_NAMES.contains(&name)
+            && !header.value().iter().any(|byte| b"\0\r\n".contains(byte))
+    });
+    let content_lengths: Option<BTreeSet<u64>> = read_values(b"content-length")
+        .map(|value| {
+            std::str::from_utf8(value)
+                .ok()
+                .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit()))?
+                .parse()
+                .ok()
+        })
+        .collect();
+    let is_length_valid = content_lengths.is_some_and(|lengths| lengths.len() <= 1);
+    let mut statuses = read_values(b":status");
+
+    match (statuses.next()?, statuses.next()) {
+        (b"101", _) => None,
+        (status @ [b'1'..=b'5', b'0'..=b'9', b'0'..=b'9'], None)
+            if are_fields_valid && is_length_valid =>
+        {
+            std::str::from_utf8(status).ok()?.parse().ok()
+        }
+        _ => None,
+    }
+}
+
+fn check_trailers(headers: &[Header]) -> bool {
+    headers.iter().all(|header| {
+        header.name().first().is_some_and(|first| *first != b':')
+            && !header.name().iter().any(u8::is_ascii_uppercase)
+    })
+}
+
 /// An HTTP/3 settings.
+#[derive(Default)]
 struct Http3Settings {
     pub max_field_section_size: Option<u64>,
     pub qpack_max_table_capacity: Option<u64>,
@@ -2130,6 +2164,25 @@ struct Http3Settings {
     pub is_datagram_enabled: bool,
     pub is_grease_enabled: bool,
     pub raw: Option<Vec<(u64, u64)>>,
+}
+
+impl Http3Settings {
+    fn from_peer(raw: Vec<(u64, u64)>) -> Self {
+        let read = |setting: u64| {
+            raw.iter()
+                .find(|(id, _)| *id == setting)
+                .map(|(_, value)| *value)
+        };
+
+        Http3Settings {
+            max_field_section_size: read(frame::SETTINGS_MAX_FIELD_SECTION_SIZE),
+            qpack_max_table_capacity: read(frame::SETTINGS_QPACK_MAX_TABLE_CAPACITY),
+            qpack_blocked_streams: read(frame::SETTINGS_QPACK_BLOCKED_STREAMS),
+            connect_protocol_enabled: read(frame::SETTINGS_ENABLE_CONNECT_PROTOCOL),
+            raw: Some(raw),
+            ..Default::default()
+        }
+    }
 }
 
 /// An endpoint's QPACK streams.
@@ -2158,7 +2211,6 @@ impl QpackSendStream {
 
 /// An extensible HTTP/3 Priority Parameters
 #[derive(Debug, PartialEq, Eq)]
-#[repr(C)]
 pub struct Http3Priority {
     pub urgency: u8,
     pub incremental: bool,
@@ -2241,5 +2293,688 @@ impl TryFrom<&[u8]> for Http3Priority {
         };
 
         Ok(Http3Priority::new(urgency, incremental))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connection::tests::create_established_client;
+    use crate::connection::tests::read_close;
+    use crate::connection::tests::receive_data_frame;
+    use crate::frame::Frame;
+    use crate::h3::Header;
+    use crate::h3::frame::*;
+
+    const REQUEST: u64 = 0;
+    const SERVER_CONTROL: u64 = 3;
+    const SERVER_STREAM: u64 = 7;
+    const BODY: &[u8] = b"answer";
+    const SETTINGS: [u8; 2] = [SETTINGS_FRAME_TYPE as u8, 0];
+    const PRIORITY_UPDATE_FRAME_PUSH_TYPE: u64 = 0xf0701;
+    const UNKNOWN_FRAME_TYPE: u64 = 0x21;
+    const LONGEST_FIELD_SECTION: u64 = 16 * 1024 * 1024;
+    const FIELD_SECTION_LIMIT: u64 = 1024;
+
+    fn start_request() -> (Connection, Http3Connection) {
+        let mut client = create_established_client();
+        let mut config = Http3Config::new().unwrap();
+        config.set_qpack_max_table_capacity(4096);
+        config.set_qpack_blocked_streams(1);
+        config.set_max_field_section_size(FIELD_SECTION_LIMIT);
+        let mut http3 = Http3Connection::new_with_quic_conn(&mut client, &config).unwrap();
+        let headers = [Header::new(b":method", b"GET")];
+
+        assert_eq!(http3.stream_new(&mut client).unwrap(), REQUEST);
+        http3
+            .send_headers(&mut client, REQUEST, &headers, true)
+            .unwrap();
+
+        (client, http3)
+    }
+
+    fn receive(client: &mut Connection, stream_id: u64, offset: u64, data: &[u8], fin: bool) {
+        receive_data_frame(
+            client,
+            Frame::Stream {
+                stream_id,
+                offset,
+                length: data.len(),
+                fin,
+                data: data.to_vec().into(),
+            },
+        );
+    }
+
+    fn receive_reset(client: &mut Connection, stream_id: u64, final_size: u64) {
+        receive_data_frame(
+            client,
+            Frame::ResetStream {
+                stream_id,
+                error_code: 0,
+                final_size,
+            },
+        );
+    }
+
+    fn poll_all(
+        client: &mut Connection,
+        http3: &mut Http3Connection,
+    ) -> (Vec<Http3Event>, Vec<u8>) {
+        let mut events = Vec::new();
+        let mut body = Vec::new();
+
+        while let Ok((stream_id, event)) = http3.poll(client) {
+            if event == Http3Event::Data {
+                let mut buffer = [0; 64];
+                while let Ok(read) = http3.recv_body(client, stream_id, &mut buffer) {
+                    body.extend_from_slice(&buffer[..read]);
+                }
+            }
+            events.push(event);
+        }
+
+        (events, body)
+    }
+
+    fn encode_frame(frame_type: u64, payload: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0; payload.len() + 16];
+        let length = Http3Frame::encode_reserved_frame(frame_type, payload, &mut bytes).unwrap();
+        bytes.truncate(length);
+
+        bytes
+    }
+
+    fn announce_frame(frame_type: u64, length: u64) -> Vec<u8> {
+        let mut bytes = vec![0; 16];
+        let mut unwritten = &mut bytes[..];
+        unwritten.write_varint(frame_type).unwrap();
+        unwritten.write_varint(length).unwrap();
+        let written = 16 - unwritten.len();
+        bytes.truncate(written);
+
+        bytes
+    }
+
+    fn encode_fields(fields: &[(&str, &str)]) -> Vec<u8> {
+        let mut section = vec![0; 2];
+
+        for (name, value) in fields {
+            match name.len() {
+                length @ 0..7 => section.push(0x20 | length as u8),
+                length => section.extend([0x27, length as u8 - 7]),
+            }
+            section.extend(name.as_bytes());
+            section.push(value.len() as u8);
+            section.extend(value.as_bytes());
+        }
+
+        encode_frame(HEADERS_FRAME_TYPE, &section)
+    }
+
+    fn encode_answer() -> Vec<u8> {
+        [
+            encode_fields(&[(":status", "200")]),
+            encode_frame(DATA_FRAME_TYPE, BODY),
+        ]
+        .concat()
+    }
+
+    fn receive_control(client: &mut Connection, http3: &mut Http3Connection, frames: &[u8]) {
+        let data = [&[stream::HTTP3_CONTROL_STREAM_TYPE as u8], frames].concat();
+
+        receive(client, SERVER_CONTROL, 0, &data, false);
+        poll_all(client, http3);
+    }
+
+    #[test]
+    fn a_frame_chrome_refuses_closes_the_connection_with_the_code_chrome_sends() {
+        let after_settings = |frame: Vec<u8>| [SETTINGS.to_vec(), frame].concat();
+        let answer = encode_answer();
+
+        let behind_answer = |frame: Vec<u8>| [encode_answer(), frame].concat();
+        let trailers = encode_fields(&[("a", "b")]);
+        // Fields of 42 bytes each, one more than fit into the limit.
+        let section_above_limit = [&[0; 2][..], &[0xd1; FIELD_SECTION_LIMIT as usize / 42 + 1]];
+
+        for (name, control, request, close) in [
+            (
+                "DATA as the first control frame",
+                encode_frame(DATA_FRAME_TYPE, BODY),
+                vec![],
+                (true, 0x105),
+            ),
+            (
+                "a frame of HTTP/2 as the first control frame",
+                encode_frame(0x6, BODY),
+                vec![],
+                (true, 0x105),
+            ),
+            (
+                "CANCEL_PUSH as the first control frame",
+                encode_frame(CANCEL_PUSH_FRAME_TYPE, &[0]),
+                vec![],
+                (true, 0x106),
+            ),
+            (
+                "PUSH_PROMISE on the control stream",
+                after_settings(encode_frame(PUSH_PROMISE_FRAME_TYPE, &[0])),
+                vec![],
+                (true, 0x106),
+            ),
+            (
+                "MAX_PUSH_ID that is too long",
+                after_settings(encode_frame(MAX_PUSH_ID_FRAME_TYPE, &[0; 9])),
+                vec![],
+                (true, 0x107),
+            ),
+            (
+                "MAX_PUSH_ID with bytes behind its number",
+                after_settings(encode_frame(MAX_PUSH_ID_FRAME_TYPE, &[0; 2])),
+                vec![],
+                (true, 0x106),
+            ),
+            (
+                "SETTINGS cut inside a value",
+                encode_frame(SETTINGS_FRAME_TYPE, &[0x01, 0x40]),
+                vec![],
+                (true, 0x106),
+            ),
+            (
+                "SETTINGS above one mebibyte",
+                announce_frame(SETTINGS_FRAME_TYPE, 1024 * 1024 + 1),
+                vec![],
+                (true, 0x107),
+            ),
+            (
+                "PRIORITY_UPDATE that cannot be read",
+                after_settings(encode_frame(
+                    PRIORITY_UPDATE_FRAME_REQUEST_TYPE,
+                    b"\x00u=\x7f",
+                )),
+                vec![],
+                (true, 0x101),
+            ),
+            (
+                "PUSH_PROMISE on a request stream",
+                SETTINGS.to_vec(),
+                encode_frame(PUSH_PROMISE_FRAME_TYPE, &[0]),
+                (true, 0x106),
+            ),
+            (
+                "CANCEL_PUSH on a request stream",
+                SETTINGS.to_vec(),
+                [answer.clone(), encode_frame(CANCEL_PUSH_FRAME_TYPE, &[0])].concat(),
+                (true, 0x106),
+            ),
+            (
+                "CANCEL_PUSH behind SETTINGS",
+                after_settings(encode_frame(CANCEL_PUSH_FRAME_TYPE, &[0])),
+                vec![],
+                (true, 0x106),
+            ),
+            (
+                "a frame of HTTP/2 behind SETTINGS",
+                after_settings(encode_frame(0x2, BODY)),
+                vec![],
+                (true, 0x105),
+            ),
+            (
+                "a frame of HTTP/2 behind the answer",
+                SETTINGS.to_vec(),
+                behind_answer(encode_frame(0x8, BODY)),
+                (true, 0x105),
+            ),
+            (
+                "GOAWAY that is too long",
+                after_settings(encode_frame(GOAWAY_FRAME_TYPE, &[0; 9])),
+                vec![],
+                (true, 0x107),
+            ),
+            (
+                "GOAWAY with bytes behind its number",
+                after_settings(encode_frame(GOAWAY_FRAME_TYPE, &[0; 2])),
+                vec![],
+                (true, 0x106),
+            ),
+            (
+                "GOAWAY that is too long as the first control frame",
+                encode_frame(GOAWAY_FRAME_TYPE, &[0; 9]),
+                vec![],
+                (true, 0x107),
+            ),
+            (
+                "GOAWAY that is too long on a request stream",
+                SETTINGS.to_vec(),
+                encode_frame(GOAWAY_FRAME_TYPE, &[0; 9]),
+                (true, 0x107),
+            ),
+            (
+                "GOAWAY with bytes behind its number on a request stream",
+                SETTINGS.to_vec(),
+                encode_frame(GOAWAY_FRAME_TYPE, &[0; 2]),
+                (true, 0x106),
+            ),
+            (
+                "ORIGIN that is cut short",
+                after_settings(encode_frame(ORIGIN_FRAME_TYPE, &[0, 1])),
+                vec![],
+                (true, 0x106),
+            ),
+            (
+                "ACCEPT_CH that is cut short",
+                after_settings(encode_frame(ACCEPT_CH_FRAME_TYPE, &[1])),
+                vec![],
+                (true, 0x106),
+            ),
+            (
+                "ORIGIN above one mebibyte",
+                after_settings(announce_frame(ORIGIN_FRAME_TYPE, 1024 * 1024 + 1)),
+                vec![],
+                (true, 0x107),
+            ),
+            (
+                "ORIGIN on a request stream",
+                SETTINGS.to_vec(),
+                encode_frame(ORIGIN_FRAME_TYPE, &[]),
+                (true, 0x105),
+            ),
+            (
+                "ACCEPT_CH on a request stream",
+                SETTINGS.to_vec(),
+                encode_frame(ACCEPT_CH_FRAME_TYPE, &[]),
+                (true, 0x105),
+            ),
+            (
+                "a setting that comes twice",
+                encode_frame(SETTINGS_FRAME_TYPE, &[0x21, 0, 0x21, 0]),
+                vec![],
+                (true, 0x109),
+            ),
+            (
+                "datagrams set to two",
+                encode_frame(SETTINGS_FRAME_TYPE, &[0x33, 2]),
+                vec![],
+                (true, 0x109),
+            ),
+            (
+                "DATA behind nothing but an informational head",
+                SETTINGS.to_vec(),
+                [
+                    encode_fields(&[(":status", "103")]),
+                    encode_frame(DATA_FRAME_TYPE, BODY),
+                ]
+                .concat(),
+                (true, 0x105),
+            ),
+            (
+                "DATA behind the trailers",
+                SETTINGS.to_vec(),
+                behind_answer([trailers.clone(), encode_frame(DATA_FRAME_TYPE, BODY)].concat()),
+                (true, 0x105),
+            ),
+            (
+                "HEADERS behind the trailers",
+                SETTINGS.to_vec(),
+                behind_answer(trailers.repeat(2)),
+                (true, 0x105),
+            ),
+            (
+                "trailers with a pseudo header",
+                SETTINGS.to_vec(),
+                behind_answer(encode_fields(&[(":status", "200")])),
+                (false, 0x1),
+            ),
+            (
+                "trailers with a capital letter",
+                SETTINGS.to_vec(),
+                behind_answer(encode_fields(&[("A", "b")])),
+                (false, 0x1),
+            ),
+            (
+                "a broken field behind the limit of a section",
+                SETTINGS.to_vec(),
+                encode_frame(
+                    HEADERS_FRAME_TYPE,
+                    &[&section_above_limit.concat()[..], &[0xff]].concat(),
+                ),
+                (true, 0x200),
+            ),
+            (
+                "a blocked section that is longer than the limit",
+                SETTINGS.to_vec(),
+                encode_frame(
+                    HEADERS_FRAME_TYPE,
+                    &[&[2, 0][..], &[0xd1; FIELD_SECTION_LIMIT as usize + 1]].concat(),
+                ),
+                (true, 0x200),
+            ),
+        ] {
+            let (mut client, mut http3) = start_request();
+
+            receive_control(&mut client, &mut http3, &control);
+            receive(&mut client, REQUEST, 0, &request, false);
+            poll_all(&mut client, &mut http3);
+
+            assert_eq!(read_close(&client), Some(close), "{name}");
+        }
+    }
+
+    #[test]
+    fn frames_chrome_passes_over_leave_the_answer_whole() {
+        let after_settings = |frame: Vec<u8>| [SETTINGS.to_vec(), frame].concat();
+        let answer = encode_answer();
+        let unknown_settings: Vec<u8> = (0..200).flat_map(|id| [0x7f, id, 0]).collect();
+
+        for (name, control, request) in [
+            (
+                "the reserved setting 0x00",
+                encode_frame(SETTINGS_FRAME_TYPE, &[0, 1]),
+                answer.clone(),
+            ),
+            (
+                "SETTINGS above 256 bytes",
+                encode_frame(SETTINGS_FRAME_TYPE, &unknown_settings),
+                answer.clone(),
+            ),
+            (
+                "PRIORITY_UPDATE for a request",
+                after_settings(encode_frame(
+                    PRIORITY_UPDATE_FRAME_REQUEST_TYPE,
+                    b"\x00u=3, i",
+                )),
+                answer.clone(),
+            ),
+            (
+                "PRIORITY_UPDATE for a push",
+                after_settings(encode_frame(PRIORITY_UPDATE_FRAME_PUSH_TYPE, b"\x00u=3")),
+                answer.clone(),
+            ),
+            (
+                "ORIGIN and ACCEPT_CH behind SETTINGS",
+                after_settings(
+                    [ORIGIN_FRAME_TYPE, ACCEPT_CH_FRAME_TYPE]
+                        .map(|frame_type| encode_frame(frame_type, &[]))
+                        .concat(),
+                ),
+                answer.clone(),
+            ),
+            (
+                "an unknown frame behind the trailers",
+                SETTINGS.to_vec(),
+                [
+                    answer.clone(),
+                    encode_fields(&[("a b", "c\n")]),
+                    encode_frame(UNKNOWN_FRAME_TYPE, BODY),
+                ]
+                .concat(),
+            ),
+            (
+                "a head with fields that only look wrong",
+                SETTINGS.to_vec(),
+                [
+                    encode_fields(&[
+                        ("host", "\x01"),
+                        ("content-length", "7"),
+                        (":status", "200"),
+                        (":unknown", ""),
+                        ("content-length", "07"),
+                    ]),
+                    encode_frame(DATA_FRAME_TYPE, BODY),
+                ]
+                .concat(),
+            ),
+            (
+                "PRIORITY_UPDATE for a push before the answer",
+                SETTINGS.to_vec(),
+                [
+                    encode_frame(PRIORITY_UPDATE_FRAME_PUSH_TYPE, b""),
+                    answer.clone(),
+                ]
+                .concat(),
+            ),
+        ] {
+            let (mut client, mut http3) = start_request();
+
+            receive_control(&mut client, &mut http3, &control);
+            receive(&mut client, REQUEST, 0, &request, true);
+            let (events, body) = poll_all(&mut client, &mut http3);
+
+            assert_eq!(
+                (
+                    read_close(&client),
+                    events.last(),
+                    String::from_utf8_lossy(&body)
+                ),
+                (
+                    None,
+                    Some(&Http3Event::Finished),
+                    String::from_utf8_lossy(BODY)
+                ),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_head_chrome_refuses_resets_its_stream_alone() {
+        let with_status = |field| vec![(":status", "200"), field];
+
+        for (name, fields) in [
+            ("no status", vec![("a", "b")]),
+            ("a status that is no number", vec![(":status", "abc")]),
+            ("a status of four digits", vec![(":status", "0200")]),
+            ("a status above 599", vec![(":status", "600")]),
+            ("two statuses", with_status((":status", "200"))),
+            ("the status 101", vec![(":status", "101")]),
+            ("a name without a letter", with_status(("", "b"))),
+            ("a name with a capital letter", with_status(("Ab", ""))),
+            ("a name with a space", with_status(("a b", ""))),
+            ("a value with a line feed", with_status(("a", "\n"))),
+            ("a field of the connection", with_status(("connection", ""))),
+            (
+                "a length that is no number",
+                with_status(("content-length", "+6")),
+            ),
+            (
+                "two lengths",
+                vec![
+                    (":status", "200"),
+                    ("content-length", "6"),
+                    ("content-length", "7"),
+                ],
+            ),
+            (
+                "an informational head with a space in a name",
+                vec![(":status", "103"), ("a b", "")],
+            ),
+        ] {
+            for is_end in [false, true] {
+                let (mut client, mut http3) = start_request();
+
+                receive(&mut client, REQUEST, 0, &encode_fields(&fields), is_end);
+                let (events, _) = poll_all(&mut client, &mut http3);
+
+                assert_eq!(
+                    (events, read_close(&client)),
+                    (vec![Http3Event::Reset(0x101)], None),
+                    "{name}, at the end of the stream {is_end}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_bidirectional_stream_of_the_server_is_passed_over_only_behind_its_goaway() {
+        const SERVER_BIDIRECTIONAL: u64 = 1;
+        let goaway = encode_frame(GOAWAY_FRAME_TYPE, &[4]);
+
+        for (control, close) in [
+            (SETTINGS.to_vec(), Some((false, 0xa))),
+            ([&SETTINGS[..], &goaway].concat(), None),
+        ] {
+            let (mut client, mut http3) = start_request();
+
+            receive_control(&mut client, &mut http3, &control);
+            receive(&mut client, SERVER_BIDIRECTIONAL, 0, BODY, false);
+            poll_all(&mut client, &mut http3);
+
+            assert_eq!(read_close(&client), close);
+        }
+    }
+
+    #[test]
+    fn a_body_behind_a_head_that_waits_for_the_dynamic_table_arrives_whole() {
+        let (mut client, mut http3) = start_request();
+        let answer = [
+            encode_frame(HEADERS_FRAME_TYPE, &[2, 0, 0x80]),
+            encode_frame(DATA_FRAME_TYPE, BODY),
+        ]
+        .concat();
+        // The type of the encoder stream, a capacity of 4096 and an insert of `:status: 200`.
+        let inserts = [&[2, 0x3f, 0xe1, 0x1f, 0xd8, 3][..], b"200"].concat();
+
+        receive(&mut client, REQUEST, 0, &answer, true);
+        assert_eq!(poll_all(&mut client, &mut http3), (vec![], vec![]));
+        receive(&mut client, SERVER_STREAM, 0, &inserts, false);
+        let (events, body) = poll_all(&mut client, &mut http3);
+
+        assert_eq!(
+            (events.last(), &body[..], read_close(&client)),
+            (Some(&Http3Event::Finished), BODY, None)
+        );
+    }
+
+    #[test]
+    fn an_unknown_frame_of_any_length_is_passed_over_as_it_arrives() {
+        let (mut client, mut http3) = start_request();
+        let unknown = [
+            announce_frame(UNKNOWN_FRAME_TYPE, LONGEST_FIELD_SECTION + 1),
+            vec![0; 8192],
+        ]
+        .concat();
+
+        receive_control(&mut client, &mut http3, &[&SETTINGS[..], &unknown].concat());
+        receive(&mut client, REQUEST, 0, &unknown, false);
+        let (events, _) = poll_all(&mut client, &mut http3);
+
+        assert_eq!((events, read_close(&client)), (vec![], None));
+    }
+
+    #[test]
+    fn a_head_longer_than_any_buffer_resets_its_stream_at_its_end_and_keeps_the_connection() {
+        let (mut client, mut http3) = start_request();
+        let start = announce_frame(HEADERS_FRAME_TYPE, LONGEST_FIELD_SECTION + 1);
+        let section = [&[0; 2][..], &vec![0xd1; LONGEST_FIELD_SECTION as usize - 1]].concat();
+        let mut offset = 0;
+        let mut ends = vec![];
+
+        for chunk in [&start, &section]
+            .into_iter()
+            .flat_map(|part| part.chunks(1 << 16))
+        {
+            ends.extend(poll_all(&mut client, &mut http3).0);
+            receive(&mut client, REQUEST, offset, chunk, false);
+            offset += chunk.len() as u64;
+        }
+
+        assert_eq!(ends, vec![], "Chrome reads a head to its end first");
+        assert_eq!(
+            (poll_all(&mut client, &mut http3).0, read_close(&client)),
+            (vec![Http3Event::Reset(0x107)], None)
+        );
+    }
+
+    #[test]
+    fn a_critical_stream_that_ends_closes_the_connection_with_the_code_of_its_end() {
+        for stream_type in [
+            stream::HTTP3_CONTROL_STREAM_TYPE,
+            stream::QPACK_ENCODER_STREAM_TYPE,
+            stream::QPACK_DECODER_STREAM_TYPE,
+        ] {
+            let content = match stream_type {
+                stream::HTTP3_CONTROL_STREAM_TYPE => [&[0], &SETTINGS[..]].concat(),
+                _ => vec![stream_type as u8],
+            };
+            let length = content.len() as u64;
+            let start = || {
+                let (mut client, mut http3) = start_request();
+                receive(&mut client, SERVER_CONTROL, 0, &content, false);
+                poll_all(&mut client, &mut http3);
+
+                (client, http3)
+            };
+
+            let (mut ended, mut http3) = start();
+            receive(&mut ended, SERVER_CONTROL, length, &[], true);
+            poll_all(&mut ended, &mut http3);
+
+            let (mut reset, mut http3) = start();
+            receive_reset(&mut reset, SERVER_CONTROL, length);
+            poll_all(&mut reset, &mut http3);
+
+            let (mut ended_with_type, mut http3) = start_request();
+            receive(&mut ended_with_type, SERVER_CONTROL, 0, &content, true);
+            poll_all(&mut ended_with_type, &mut http3);
+
+            let (mut ended_behind_type, mut http3) = start_request();
+            receive(&mut ended_behind_type, SERVER_CONTROL, 0, &content, false);
+            receive(&mut ended_behind_type, SERVER_CONTROL, length, &[], true);
+            poll_all(&mut ended_behind_type, &mut http3);
+
+            assert_eq!(
+                [&ended, &reset, &ended_with_type, &ended_behind_type].map(read_close),
+                [
+                    Some((false, 0xa)),
+                    Some((true, 0x104)),
+                    None,
+                    Some((false, 0xa))
+                ],
+                "stream type {stream_type:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_request_stream_reset_before_its_end_cancels_its_field_section() {
+        let answer = encode_answer();
+        let end = answer.len() as u64;
+
+        for (name, stream_id, frames, is_cancelled) in [
+            ("a request before its end", REQUEST, vec![], true),
+            (
+                "a request behind its end",
+                REQUEST,
+                vec![(end - 1, true)],
+                false,
+            ),
+            ("a stream without a type", SERVER_STREAM, vec![], false),
+        ] {
+            let (mut client, mut http3) = start_request();
+            let decoder_stream = http3.local_qpack_decoder_stream.as_ref().unwrap().stream_id;
+            let capacity = client.stream_capacity(decoder_stream).unwrap();
+
+            for (offset, fin) in frames {
+                receive(
+                    &mut client,
+                    stream_id,
+                    offset,
+                    &answer[offset as usize..],
+                    fin,
+                );
+            }
+            receive_reset(&mut client, stream_id, end);
+            let (events, _) = poll_all(&mut client, &mut http3);
+
+            assert_eq!(
+                (
+                    client.stream_capacity(decoder_stream).unwrap() < capacity,
+                    events.len(),
+                    read_close(&client)
+                ),
+                (is_cancelled, usize::from(stream_id == REQUEST), None),
+                "{name}"
+            );
+        }
     }
 }

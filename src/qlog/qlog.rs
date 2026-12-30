@@ -23,7 +23,6 @@ use serde::Serialize;
 use self::events::Event;
 use self::events::EventData;
 use self::events::EventImportance;
-use self::events::PacketHeader;
 use crate::Error;
 use crate::Result;
 
@@ -288,11 +287,7 @@ mod tests {
     use super::*;
     use crate::qlog::events::ConnectionState;
     use crate::qlog::events::EventData;
-    use crate::qlog::events::PacketType;
     use crate::qlog::events::QuicFrame;
-    use crate::qlog::events::QuicPacketSent;
-    use crate::qlog::events::RawInfo;
-    use crate::qlog::events::tests::new_test_pkt_hdr;
 
     pub fn new_test_trace_seq() -> TraceSeq {
         TraceSeq::new(

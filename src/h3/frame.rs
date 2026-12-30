@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeSet;
+
 use crate::codec;
 use crate::codec::Decoder;
 use crate::codec::Encoder;
@@ -24,9 +26,10 @@ pub const CANCEL_PUSH_FRAME_TYPE: u64 = 0x3;
 pub const SETTINGS_FRAME_TYPE: u64 = 0x4;
 pub const PUSH_PROMISE_FRAME_TYPE: u64 = 0x5;
 pub const GOAWAY_FRAME_TYPE: u64 = 0x7;
+pub const ORIGIN_FRAME_TYPE: u64 = 0xC;
 pub const MAX_PUSH_ID_FRAME_TYPE: u64 = 0xD;
+pub const ACCEPT_CH_FRAME_TYPE: u64 = 0x89;
 pub const PRIORITY_UPDATE_FRAME_REQUEST_TYPE: u64 = 0xF0700;
-pub const PRIORITY_UPDATE_FRAME_PUSH_TYPE: u64 = 0xF0701;
 
 pub const SETTINGS_QPACK_MAX_TABLE_CAPACITY: u64 = 0x1;
 pub const SETTINGS_MAX_FIELD_SECTION_SIZE: u64 = 0x6;
@@ -37,8 +40,6 @@ pub const SETTINGS_H3_DATAGRAM: u64 = 0x33;
 const RESERVED_IDENTIFIER_MULTIPLIER: u64 = 0x1f;
 const RESERVED_IDENTIFIER_OFFSET: u64 = 0x21;
 
-const MAX_SETTINGS_PAYLOAD_SIZE: u64 = 256;
-
 #[derive(Clone, PartialEq, Eq)]
 pub enum Http3Frame {
     /// DATA frames (type=0x00) convey arbitrary, variable-length sequences of
@@ -48,10 +49,6 @@ pub enum Http3Frame {
     /// The HEADERS frame (type=0x01) is used to carry an HTTP field section
     /// that is encoded using QPACK.
     Headers { field_section: Vec<u8> },
-
-    /// The CANCEL_PUSH frame (type=0x03) is used to request cancellation of
-    /// a server push prior to the push stream being received.
-    CancelPush { push_id: u64 },
 
     /// The SETTINGS frame (type=0x04) conveys configuration parameters that
     /// affect how endpoints communicate, such as preferences and constraints
@@ -64,31 +61,13 @@ pub enum Http3Frame {
         raw: Option<Vec<(u64, u64)>>,
     },
 
-    /// The PUSH_PROMISE frame (type=0x05) is used to carry a promised request
-    /// header section from server to client on a request stream.
-    PushPromise {
-        push_id: u64,
-        field_section: Vec<u8>,
-    },
-
     /// The GOAWAY frame (type=0x07) is used to initiate graceful shutdown of
     /// an HTTP/3 connection by either endpoint.
     GoAway { id: u64 },
 
-    /// The MAX_PUSH_ID frame (type=0x0d) is used by clients to control the
-    /// number of server pushes that the server can initiate.
-    MaxPushId { push_id: u64 },
-
     /// The HTTP/3 PRIORITY_UPDATE frame (type=0xF0700) is used by clients to
     /// signal the initial priority of a response, or to reprioritize a response.
     PriorityUpdateRequest {
-        prioritized_element_id: u64,
-        priority_field_value: Vec<u8>,
-    },
-
-    /// The HTTP/3 PRIORITY_UPDATE frame (type=0xF0701) is used by clients to
-    /// reprioritize a push stream.
-    PriorityUpdatePush {
         prioritized_element_id: u64,
         priority_field_value: Vec<u8>,
     },
@@ -120,12 +99,6 @@ impl Http3Frame {
                 b.write(field_section.as_ref())?;
             }
 
-            Http3Frame::CancelPush { push_id } => {
-                b.write_varint(CANCEL_PUSH_FRAME_TYPE)?;
-                b.write_varint(codec::encode_varint_len(*push_id) as u64)?;
-                b.write_varint(*push_id)?;
-            }
-
             Http3Frame::Settings {
                 max_field_section_size,
                 qpack_max_table_capacity,
@@ -144,27 +117,10 @@ impl Http3Frame {
                 b = &mut b[len..];
             }
 
-            Http3Frame::PushPromise {
-                push_id,
-                field_section,
-            } => {
-                let len = codec::encode_varint_len(*push_id) + field_section.len();
-                b.write_varint(PUSH_PROMISE_FRAME_TYPE)?;
-                b.write_varint(len as u64)?;
-                b.write_varint(*push_id)?;
-                b.write(field_section.as_ref())?;
-            }
-
             Http3Frame::GoAway { id } => {
                 b.write_varint(GOAWAY_FRAME_TYPE)?;
                 b.write_varint(codec::encode_varint_len(*id) as u64)?;
                 b.write_varint(*id)?;
-            }
-
-            Http3Frame::MaxPushId { push_id } => {
-                b.write_varint(MAX_PUSH_ID_FRAME_TYPE)?;
-                b.write_varint(codec::encode_varint_len(*push_id) as u64)?;
-                b.write_varint(*push_id)?;
             }
 
             Http3Frame::PriorityUpdateRequest {
@@ -179,18 +135,6 @@ impl Http3Frame {
                 b.write(priority_field_value)?;
             }
 
-            Http3Frame::PriorityUpdatePush {
-                prioritized_element_id,
-                priority_field_value,
-            } => {
-                let len =
-                    codec::encode_varint_len(*prioritized_element_id) + priority_field_value.len();
-                b.write_varint(PRIORITY_UPDATE_FRAME_PUSH_TYPE)?;
-                b.write_varint(len as u64)?;
-                b.write_varint(*prioritized_element_id)?;
-                b.write(priority_field_value)?;
-            }
-
             Http3Frame::Unknown { .. } => unreachable!(),
         }
 
@@ -198,6 +142,7 @@ impl Http3Frame {
     }
 
     /// Decode an HTTP/3 frame.
+    #[cfg(test)]
     pub fn decode(mut buf: &[u8]) -> Result<Http3Frame> {
         let frame_type = buf.read_varint()?;
         let payload_length = buf.read_varint()?;
@@ -222,24 +167,45 @@ impl Http3Frame {
                 field_section: buf.read(payload_length as usize)?,
             },
 
-            CANCEL_PUSH_FRAME_TYPE => Http3Frame::CancelPush {
-                push_id: buf.read_varint()?,
+            SETTINGS_FRAME_TYPE => Self::decode_settings_frame(buf)?,
+
+            GOAWAY_FRAME_TYPE | MAX_PUSH_ID_FRAME_TYPE => {
+                let id = buf.read_varint()?;
+
+                if !buf.is_empty() {
+                    return Err(Http3Error::FrameError);
+                }
+
+                // Only a client sends MAX_PUSH_ID, Chrome reads it before it refuses it.
+                if frame_type == MAX_PUSH_ID_FRAME_TYPE {
+                    return Err(Http3Error::FrameUnexpected);
+                }
+
+                Http3Frame::GoAway { id }
+            }
+
+            PRIORITY_UPDATE_FRAME_REQUEST_TYPE => Http3Frame::PriorityUpdateRequest {
+                prioritized_element_id: buf.read_varint()?,
+                priority_field_value: buf.to_vec(),
             },
 
-            SETTINGS_FRAME_TYPE => Self::decode_settings_frame(payload_length, buf)?,
+            // Chrome wants to be able to read these two, nothing here acts on them.
+            // https://quiche.googlesource.com/quiche/+/ac027f3065b8dcdf268386040785a5dc759f79a9/quiche/quic/core/http/http_decoder.cc
+            ORIGIN_FRAME_TYPE | ACCEPT_CH_FRAME_TYPE => {
+                while !buf.is_empty() {
+                    if frame_type == ORIGIN_FRAME_TYPE {
+                        let length = buf.read_u16()?;
+                        buf.skip(length.into())?;
+                    } else {
+                        buf.read_with_varint_length()?;
+                        buf.read_with_varint_length()?;
+                    }
+                }
 
-            PUSH_PROMISE_FRAME_TYPE => Self::decode_push_promise(payload_length, buf)?,
-
-            GOAWAY_FRAME_TYPE => Http3Frame::GoAway {
-                id: buf.read_varint()?,
-            },
-
-            MAX_PUSH_ID_FRAME_TYPE => Http3Frame::MaxPushId {
-                push_id: buf.read_varint()?,
-            },
-
-            PRIORITY_UPDATE_FRAME_REQUEST_TYPE | PRIORITY_UPDATE_FRAME_PUSH_TYPE => {
-                Self::decode_priority_update(frame_type, payload_length, buf)?
+                Http3Frame::Unknown {
+                    raw_type: frame_type,
+                    payload_length,
+                }
             }
 
             _ => Http3Frame::Unknown {
@@ -310,22 +276,25 @@ impl Http3Frame {
     }
 
     /// Parse payload of an HTTP/3 SETTINGS frame.
-    fn decode_settings_frame(payload_length: u64, mut b: &[u8]) -> Result<Http3Frame> {
-        if payload_length > MAX_SETTINGS_PAYLOAD_SIZE {
-            return Err(Http3Error::ExcessiveLoad);
-        }
-
+    fn decode_settings_frame(mut b: &[u8]) -> Result<Http3Frame> {
         let mut max_field_section_size = None;
         let mut qpack_max_table_capacity = None;
         let mut qpack_blocked_streams = None;
         let mut connect_protocol_enabled = None;
         let mut raw = Vec::new();
+        let mut identifiers = BTreeSet::new();
 
         while !b.is_empty() {
             let identifier = b.read_varint()?;
             let value = b.read_varint()?;
-            raw.push((identifier, value));
 
+            if !identifiers.insert(identifier) {
+                return Err(Http3Error::SettingsError);
+            }
+            raw.push((identifier, value));
+        }
+
+        for &(identifier, value) in &raw {
             match identifier {
                 SETTINGS_MAX_FIELD_SECTION_SIZE => {
                     max_field_section_size = Some(value);
@@ -342,11 +311,14 @@ impl Http3Frame {
                     }
                     connect_protocol_enabled = Some(value);
                 }
+                SETTINGS_H3_DATAGRAM if value > 1 => return Err(Http3Error::SettingsError),
                 // Setting identifiers that were defined in [HTTP/2] where there is
                 // no corresponding HTTP/3 setting have also been reserved. These
                 // reserved settings MUST NOT be sent, and their receipt MUST be
                 // treated as a connection error of type H3_SETTINGS_ERROR.
-                0x0 | 0x2 | 0x3 | 0x4 | 0x5 => return Err(Http3Error::SettingsError),
+                // Chrome ignores 0x0 like any setting it does not know.
+                // https://quiche.googlesource.com/quiche/+/ac027f3065b8dcdf268386040785a5dc759f79a9/quiche/quic/core/http/quic_spdy_session.cc
+                0x2 | 0x3 | 0x4 | 0x5 => return Err(Http3Error::SettingsError),
                 // Unknown Settings parameters must be ignored.
                 _ => (),
             }
@@ -360,42 +332,6 @@ impl Http3Frame {
             raw: Some(raw),
         })
     }
-
-    /// Parse payload of HTTP/3 PUSH_PROMISE frame.
-    fn decode_push_promise(payload_length: u64, mut b: &[u8]) -> Result<Http3Frame> {
-        let push_id = b.read_varint()?;
-        let field_section_len = payload_length - codec::encode_varint_len(push_id) as u64;
-        let field_section = b.read(field_section_len as usize)?;
-
-        Ok(Http3Frame::PushPromise {
-            push_id,
-            field_section,
-        })
-    }
-
-    /// Parse payload of HTTP/3 PRIORITY_UPDATE frame.
-    fn decode_priority_update(
-        frame_type: u64,
-        payload_length: u64,
-        mut b: &[u8],
-    ) -> Result<Http3Frame> {
-        let prioritized_element_id = b.read_varint()?;
-        let priority_field_value_len =
-            payload_length - codec::encode_varint_len(prioritized_element_id) as u64;
-        let priority_field_value = b.read(priority_field_value_len as usize)?;
-
-        match frame_type {
-            PRIORITY_UPDATE_FRAME_REQUEST_TYPE => Ok(Http3Frame::PriorityUpdateRequest {
-                prioritized_element_id,
-                priority_field_value,
-            }),
-            PRIORITY_UPDATE_FRAME_PUSH_TYPE => Ok(Http3Frame::PriorityUpdatePush {
-                prioritized_element_id,
-                priority_field_value,
-            }),
-            _ => unreachable!(),
-        }
-    }
 }
 
 impl std::fmt::Debug for Http3Frame {
@@ -407,10 +343,6 @@ impl std::fmt::Debug for Http3Frame {
 
             Http3Frame::Headers { .. } => {
                 write!(f, "HEADERS")?;
-            }
-
-            Http3Frame::CancelPush { push_id } => {
-                write!(f, "CANCEL_PUSH push_id={push_id}")?;
             }
 
             Http3Frame::Settings {
@@ -428,24 +360,8 @@ impl std::fmt::Debug for Http3Frame {
                 )?;
             }
 
-            Http3Frame::PushPromise {
-                push_id,
-                field_section,
-            } => {
-                write!(
-                    f,
-                    "PUSH_PROMISE push_id={} len={}",
-                    push_id,
-                    field_section.len()
-                )?;
-            }
-
             Http3Frame::GoAway { id } => {
                 write!(f, "GOAWAY id={id}")?;
-            }
-
-            Http3Frame::MaxPushId { push_id } => {
-                write!(f, "MAX_PUSH_ID push_id={push_id}")?;
             }
 
             Http3Frame::PriorityUpdateRequest {
@@ -455,18 +371,6 @@ impl std::fmt::Debug for Http3Frame {
                 write!(
                     f,
                     "PRIORITY_UPDATE request id={} priority_field_len={}",
-                    prioritized_element_id,
-                    priority_field_value.len()
-                )?;
-            }
-
-            Http3Frame::PriorityUpdatePush {
-                prioritized_element_id,
-                priority_field_value,
-            } => {
-                write!(
-                    f,
-                    "PRIORITY_UPDATE push id={} priority_field_len={}",
                     prioritized_element_id,
                     priority_field_value.len()
                 )?;
@@ -524,14 +428,6 @@ mod tests {
     }
 
     #[test]
-    fn cancel_push_frame() {
-        let frame = Http3Frame::CancelPush { push_id: 0 };
-
-        test_encode_and_decode(&frame).unwrap();
-        assert_eq!(format!("{:?}", frame), "CANCEL_PUSH push_id=0");
-    }
-
-    #[test]
     fn settings_frame() {
         let frame = Http3Frame::Settings {
             max_field_section_size: Some(1024),
@@ -576,7 +472,7 @@ mod tests {
         let frame_hdr_len = 2;
         let mut d = [SETTINGS_FRAME_TYPE as u8, frame_payload_len as u8, 0x0, 1];
 
-        let prohibited_values = [0x0, 0x2, 0x3, 0x4, 0x5];
+        let prohibited_values = [0x2, 0x3, 0x4, 0x5];
         for val in prohibited_values {
             // write SETTING type field with a prohibited value
             d[frame_hdr_len] = val;
@@ -592,42 +488,11 @@ mod tests {
     }
 
     #[test]
-    fn settings_frame_too_large() {
-        let frame_payload_len = MAX_SETTINGS_PAYLOAD_SIZE + 1;
-        let frame_hdr_len = 2;
-        let d = [SETTINGS_FRAME_TYPE as u8, frame_payload_len as u8, 0x1, 1];
-
-        assert_eq!(
-            Http3Frame::decode_payload(SETTINGS_FRAME_TYPE, frame_payload_len, &d[frame_hdr_len..]),
-            Err(Http3Error::ExcessiveLoad)
-        );
-    }
-
-    #[test]
-    fn push_promise_frame() {
-        let frame = Http3Frame::PushPromise {
-            push_id: 0,
-            field_section: new_test_data(16),
-        };
-
-        test_encode_and_decode(&frame).unwrap();
-        assert_eq!(format!("{:?}", frame), "PUSH_PROMISE push_id=0 len=16");
-    }
-
-    #[test]
     fn goaway_frame() {
         let frame = Http3Frame::GoAway { id: 16 };
 
         test_encode_and_decode(&frame).unwrap();
         assert_eq!(format!("{:?}", frame), "GOAWAY id=16");
-    }
-
-    #[test]
-    fn max_push_id_frame() {
-        let frame = Http3Frame::MaxPushId { push_id: 128 };
-
-        test_encode_and_decode(&frame).unwrap();
-        assert_eq!(format!("{:?}", frame), "MAX_PUSH_ID push_id=128");
     }
 
     #[test]
@@ -641,20 +506,6 @@ mod tests {
         assert_eq!(
             format!("{:?}", frame),
             "PRIORITY_UPDATE request id=4 priority_field_len=16"
-        );
-    }
-
-    #[test]
-    fn priority_update_push_frame() {
-        let frame = Http3Frame::PriorityUpdatePush {
-            prioritized_element_id: 10,
-            priority_field_value: new_test_data(16),
-        };
-
-        test_encode_and_decode(&frame).unwrap();
-        assert_eq!(
-            format!("{:?}", frame),
-            "PRIORITY_UPDATE push id=10 priority_field_len=16"
         );
     }
 

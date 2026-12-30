@@ -16,7 +16,6 @@
 
 #![allow(unused_variables)]
 
-use core::ops::Range;
 use std::any::Any;
 use std::cell::RefCell;
 use std::cmp;
@@ -36,8 +35,6 @@ use self::ConnectionFlags::*;
 use self::cid::ConnectionIdItem;
 use self::space::BufferFlags;
 use self::space::BufferType;
-use self::space::PacketNumSpace;
-use self::space::RateSamplePacketState;
 use self::space::SpaceId;
 use self::stream::SendBuf;
 use self::stream::Stream;
@@ -55,11 +52,9 @@ use crate::FourTupleIter;
 use crate::MultipathConfig;
 use crate::PacketInfo;
 use crate::PathEvent;
-use crate::PathStats;
 use crate::RecoveryConfig;
 use crate::Result;
 use crate::Shutdown;
-use crate::codec;
 use crate::codec::Decoder;
 use crate::codec::Encoder;
 use crate::error::ConnectionError;
@@ -75,11 +70,8 @@ use crate::qlog;
 #[cfg(feature = "qlog")]
 use crate::qlog::events;
 use crate::tls;
-use crate::tls::Keys;
 use crate::tls::Level;
-use crate::tls::Open;
 use crate::tls::TlsSession;
-use crate::token::AddressToken;
 use crate::token::ResetToken;
 use crate::trans_param::TransportParams;
 
@@ -93,6 +85,10 @@ pub struct Connection {
 
     /// Packet number spaces.
     spaces: space::PacketNumSpaceMap,
+
+    /// The length of the next packet number, measured once the packet before it
+    /// was sent, and the space it was measured for.
+    next_pkt_num_len: Option<(SpaceId, usize)>,
 
     /// The path manager.
     paths: path::PathMap,
@@ -187,6 +183,15 @@ pub struct Connection {
 
     is_ack_unserializable: bool,
 
+    /// What a session remembers of the server, until early data starts with it.
+    remembered_state: Option<(TransportParams, Vec<(u64, u64)>)>,
+
+    /// The remembered settings that early data was sent with.
+    early_data_settings: Option<Vec<(u64, u64)>>,
+
+    /// The settings the server sent, to be remembered with its sessions.
+    peer_settings: Option<Vec<(u64, u64)>>,
+
     /// Unique trace id for debug logging
     trace_id: String,
 }
@@ -223,12 +228,13 @@ pub(crate) fn copy_session_without_early_data(
     let parameters_length = buf.read_u64()?;
     let parameters_bytes = buf.read(parameters_length as usize)?;
     let copied = copy_tls_session(&session_bytes)?;
-    let mut session = Vec::with_capacity(16 + copied.len() + parameters_bytes.len());
+    let mut session = Vec::with_capacity(16 + copied.len() + parameters_bytes.len() + buf.len());
 
     session.extend_from_slice(&(copied.len() as u64).to_be_bytes());
     session.extend_from_slice(&copied);
     session.extend_from_slice(&parameters_length.to_be_bytes());
     session.extend_from_slice(&parameters_bytes);
+    session.extend_from_slice(buf);
 
     Ok(session)
 }
@@ -243,38 +249,20 @@ impl Connection {
         server_name: Option<&str>,
         conf: &Config,
     ) -> Result<Self> {
-        Connection::new(scid, local, remote, server_name, None, conf)
-    }
-
-    /// Create a new QUIC connection
-    ///
-    /// The `scid` is the local cid for the connection.
-    /// The `addr_token` is optional and used to create the server connection. It
-    /// is extracted from Initial packet with Token sent by the client connection.
-    fn new(
-        scid: &ConnectionId,
-        local: SocketAddr,
-        remote: SocketAddr,
-        server_name: Option<&str>,
-        addr_token: Option<&AddressToken>,
-        conf: &Config,
-    ) -> Result<Self> {
         let trace_id = format!("CLIENT-{}", scid);
 
         let path = path::Path::new(local, remote, true, &conf.recovery, &trace_id);
 
         let cid_limit = conf.local_transport_params.active_conn_id_limit as usize;
-        let paths = path::PathMap::new(path, cid_limit, conf.anti_amplification_factor);
+        let paths = path::PathMap::new(path, cid_limit);
 
         let active_pid = paths.get_active_path_id()?;
         let reset_token = None;
         let cids = cid::ConnectionIdMgr::new(cid_limit, scid, active_pid, reset_token);
 
-        let mut streams = stream::StreamMap::new(
-            conf.max_connection_window,
-            conf.max_stream_window,
-            stream::StreamTransportParams::from(&conf.local_transport_params),
-        );
+        let mut streams = stream::StreamMap::new(stream::StreamTransportParams::from(
+            &conf.local_transport_params,
+        ));
         streams.set_trace_id(&trace_id);
 
         let mut tls_session = conf.new_tls_session(server_name)?;
@@ -289,6 +277,7 @@ impl Connection {
             version: crate::QUIC_VERSION_V1,
             cids,
             spaces: space::PacketNumSpaceMap::new(),
+            next_pkt_num_len: None,
             paths,
             multipath_scheduler: None,
             multipath_conf: conf.multipath.clone(),
@@ -323,6 +312,9 @@ impl Connection {
             close_packet_types: None,
             is_close_frame_deferred: false,
             is_ack_unserializable: false,
+            remembered_state: None,
+            early_data_settings: None,
+            peer_settings: None,
             trace_id,
         };
 
@@ -337,12 +329,6 @@ impl Connection {
 
         // Always advertise initial_source_connection_id (can be zero-length).
         conn.local_transport_params.initial_source_connection_id = Some(conn.cids.get_scid(0)?.cid);
-        if let Some(addr_token) = addr_token {
-            conn.local_transport_params
-                .original_destination_connection_id = addr_token.odcid;
-            conn.local_transport_params.retry_source_connection_id = addr_token.rscid;
-            conn.flags.insert(DidRetry);
-        }
         conn.local_transport_params.stateless_reset_token = reset_token;
         conn.set_transport_params()?;
 
@@ -379,7 +365,12 @@ impl Connection {
         let params_len = buf.read_u64()? as usize;
         let params_bytes = buf.read(params_len)?;
         let (peer_params, _) = TransportParams::decode(&params_bytes)?;
-        self.set_peer_trans_params(peer_params)?;
+
+        let mut settings = Vec::new();
+        while !buf.is_empty() {
+            settings.push((buf.read_u64()?, buf.read_u64()?));
+        }
+        self.remembered_state = Some((peer_params, settings));
 
         Ok(())
     }
@@ -465,7 +456,7 @@ impl Connection {
                 Ok(s) => s,
                 Err(Error::Done) => left, // stop and skip the remaining data
                 Err(e) => {
-                    self.close(false, e.to_wire(), b"").ok(); // close connection
+                    self.close_on_error(&e);
                     info!("{} recv error and close {:?}", self.trace_id, e);
                     return Err(e);
                 }
@@ -504,7 +495,7 @@ impl Connection {
 
         // Process Version Negotiation packet
         if hdr.pkt_type == PacketType::VersionNegotiation {
-            return self.process_version_negotiation(&hdr, &buf[read..], info.time);
+            return self.process_version_negotiation(&hdr, &buf[read..]);
         }
 
         // Process Retry packet
@@ -613,9 +604,9 @@ impl Connection {
             bytes::Bytes::copy_from_slice(&buf[payload_offset..payload_offset + payload_len])
         };
         if payload.is_empty() {
-            // An endpoint MUST treat receipt of a packet containing no frames as a connection error
-            // of type PROTOCOL_VIOLATION.
-            return Err(Error::ProtocolViolation);
+            // An endpoint MUST treat receipt of a packet containing no frames as a connection error.
+            // RFC 9000 names PROTOCOL_VIOLATION, Chrome sends FRAME_ENCODING_ERROR.
+            return Err(Error::FrameEncodingError);
         }
         read += length;
 
@@ -727,6 +718,11 @@ impl Connection {
                 ack_ranges,
                 ..
             } => {
+                let space = self.spaces.get(space_id).ok_or(Error::InternalError)?;
+                if ack_ranges.max() >= Some(space.next_pkt_num) {
+                    return Err(Error::FrameEncodingError);
+                }
+
                 // ACK Delay is decoded by multiplying the value in the field
                 // by 2 to the power of the ack_delay_exponent transport
                 // parameter sent by the sender of the ACK frame.
@@ -965,14 +961,10 @@ impl Connection {
                 self.streams.on_max_streams_frame_received(max, bidi)?;
             }
 
-            Frame::DataBlocked { max } => {
-                self.streams.on_data_blocked_frame_received(max);
-            }
-
-            Frame::StreamDataBlocked { stream_id, max } => {
-                self.streams
-                    .on_stream_data_blocked_frame_received(stream_id, max)?;
-            }
+            // We will judge whether to send MAX_DATA frame actively according to the received
+            // data, and do not rely on the DATA_BLOCKED frame from the peer.
+            // RFC 9000 forbids STREAM_DATA_BLOCKED for a send-only stream, Chrome ignores it for every stream.
+            Frame::DataBlocked { .. } | Frame::StreamDataBlocked { .. } => {}
 
             Frame::StreamsBlocked { bidi, max } => {
                 self.streams.on_streams_blocked_frame_received(max, bidi)?;
@@ -986,13 +978,8 @@ impl Connection {
     fn process_version_negotiation(
         &mut self,
         pkt_hdr: &PacketHeader,
-        mut payload: &[u8],
-        now: time::Instant,
+        payload: &[u8],
     ) -> Result<usize> {
-        if self.flags.contains(DidVersionNegotiation) {
-            return Err(Error::Done);
-        }
-
         // A client MUST discard any Version Negotiation packet if it has
         // received and successfully processed any other packet, including an
         // earlier Version Negotiation packet.
@@ -1010,39 +997,14 @@ impl Connection {
             return Err(Error::Done);
         }
 
-        let mut found_version = 0;
-        while !payload.is_empty() {
-            let version = payload.read_u32().map_err(|_| Error::Done)?;
-            if crate::version_is_supported(version) {
-                found_version = cmp::max(found_version, version);
-            }
-        }
-
-        if found_version == 0 {
-            return Err(Error::UnknownVersion);
-        }
-
-        // A client MUST discard a Version Negotiation packet that lists the
-        // QUIC version selected by the client.
-        if found_version == self.version {
+        if payload.is_empty() || payload.len() % size_of::<u32>() != 0 {
             return Err(Error::Done);
         }
 
-        self.version = found_version;
-        self.flags.insert(DidVersionNegotiation);
-        self.flags.remove(GotPeerCid);
-
-        // Reset connection state to force sending another Initial packet.
-        self.drop_space_state(SpaceId::Initial, now);
-        self.tls_session.clear()?;
-        self.set_transport_params()?;
-
-        // Derive Initial secrets based on the new version.
-        self.tls_session
-            .derive_initial_secrets(&self.dcid()?, self.version)?;
-        self.tls_session.process()?;
-
-        Err(Error::Done)
+        // Chrome gives the connection up even when the server lists its version.
+        //
+        // <https://quiche.googlesource.com/quiche/+/ac027f3065b8dcdf268386040785a5dc759f79a9/quiche/quic/core/quic_connection.cc>
+        Err(Error::UnknownVersion)
     }
 
     /// Process the incoming RETRY packet.
@@ -1079,15 +1041,20 @@ impl Connection {
         self.set_initial_dcid(pkt_hdr.scid, None, self.paths.get_active_path_id()?)?;
         self.rscid = Some(self.dcid()?);
 
-        // Reset connection state to force sending another Initial packet.
-        self.drop_space_state(SpaceId::Initial, now);
-        self.tls_session.clear()?;
+        // The recovery state starts anew, while the handshake messages are
+        // kept: the same ClientHello is sent again.
+        // See RFC 9000 Section 17.2.5.2 and RFC 9002 Section 6.3
+        self.reset_recovery(SpaceId::Initial, now);
+        self.crypto_streams
+            .borrow_mut()
+            .get_mut(Level::Initial)?
+            .send
+            .retransmit_all();
 
         // Changing the Destination Connection ID field also results in a
         // change to the keys used to protect the Initial packet.
         self.tls_session
             .derive_initial_secrets(&self.dcid()?, self.version)?;
-        self.tls_session.process()?;
 
         Err(Error::Done)
     }
@@ -1106,6 +1073,15 @@ impl Connection {
 
     /// Check and record handshake status.
     fn process_tls_session(&mut self, tls_result: Result<()>, now: time::Instant) -> Result<()> {
+        // Chrome applies what a session remembers of the server once early data starts.
+        // https://quiche.googlesource.com/quiche/+/ac027f3065b8dcdf268386040785a5dc759f79a9/quiche/quic/core/tls_client_handshaker.cc
+        if self.is_in_early_data()
+            && let Some((peer_params, settings)) = self.remembered_state.take()
+        {
+            self.set_peer_trans_params(peer_params)?;
+            self.early_data_settings = Some(settings);
+        }
+
         if self.tls_session.check_early_data_rejected()
             && !self.flags.contains(RetransmittedZeroRttData)
         {
@@ -1119,25 +1095,21 @@ impl Connection {
 
         match tls_result {
             Ok(_) => (),
-            Err(Error::Done) => {
-                // Try to parse transport parameters as soon as the first flight data is processed.
-                let peer_params = self.tls_session.peer_transport_params();
-                if !self.flags.contains(AppliedPeerTransportParams) && !peer_params.is_empty() {
-                    let (peer_params, _) = TransportParams::decode(peer_params)?;
-                    self.process_peer_trans_params(peer_params)?;
-                }
-                return Ok(());
-            }
+            Err(Error::Done) => return Ok(()),
             Err(e) => return Err(e),
         }
 
-        let peer_params = self.tls_session.peer_transport_params();
-        if !self.flags.contains(AppliedPeerTransportParams) && !peer_params.is_empty() {
-            let (peer_params, _) = TransportParams::decode(peer_params)?;
-            self.process_peer_trans_params(peer_params)?;
-        }
-
         if self.tls_session.is_completed() {
+            // RFC 9000 names TRANSPORT_PARAMETER_ERROR for a parameter of the server that is wrong,
+            // to Chrome the handshake failed, for which it sends PROTOCOL_VIOLATION.
+            // https://quiche.googlesource.com/quiche/+/ac027f3065b8dcdf268386040785a5dc759f79a9/quiche/quic/core/tls_client_handshaker.cc
+            TransportParams::decode(self.tls_session.peer_transport_params())
+                .and_then(|(peer_params, _)| self.process_peer_trans_params(peer_params))
+                .map_err(|error| match error {
+                    Error::InternalError => error,
+                    _ => Error::ProtocolViolation,
+                })?;
+
             self.flags.insert(HandshakeCompleted);
             self.events.add(Event::ConnectionEstablished);
             self.timers.stop(Timer::Handshake);
@@ -1179,6 +1151,45 @@ impl Connection {
         }
         if peer_params.retry_source_connection_id != self.rscid {
             return Err(Error::TransportParameterError);
+        }
+
+        // Chrome refuses a server that names another version than the one in use, or that sends
+        // the round trip time only a client sends.
+        // https://quiche.googlesource.com/quiche/+/ac027f3065b8dcdf268386040785a5dc759f79a9/quiche/quic/core/crypto/crypto_utils.cc
+        let is_version_wrong = peer_params
+            .version_information
+            .as_ref()
+            .is_some_and(|versions| versions.chosen_version != self.version);
+        if is_version_wrong || peer_params.google_initial_rtt.is_some_and(|rtt| rtt > 0) {
+            return Err(Error::TransportParameterError);
+        }
+
+        // The connection ID of a preferred address is the one with the sequence number 1.
+        if let Some(address) = &peer_params.preferred_address
+            && !address.connection_id.is_empty()
+        {
+            let reset_token = address.stateless_reset_token;
+            self.cids.add_dcid(
+                address.connection_id,
+                1,
+                u128::from_be_bytes(reset_token.0),
+                0,
+            )?;
+            self.events.add(Event::DcidAdvertised(reset_token));
+        }
+
+        // Chrome refuses a server that takes back a limit early data was sent with. The fault is
+        // the server's only if it accepted the early data.
+        // https://quiche.googlesource.com/quiche/+/ac027f3065b8dcdf268386040785a5dc759f79a9/quiche/quic/core/quic_session.cc
+        if self.early_data_settings.is_some()
+            && self
+                .streams
+                .check_limits_reduced(stream::StreamTransportParams::from(&peer_params))
+        {
+            return Err(match self.check_early_data_rejected() {
+                true => Error::InternalError,
+                false => Error::ProtocolViolation,
+            });
         }
 
         // The remote server can issue a stateless_reset_token transport parameter
@@ -1634,6 +1645,20 @@ impl Connection {
         }
     }
 
+    fn close_on_error(&mut self, error: &Error) {
+        if *error == Error::UnknownVersion {
+            self.close_silently(Error::InternalError.to_wire(), b"");
+            return;
+        }
+
+        let error_code = self
+            .tls_session
+            .error()
+            .map_or_else(|| error.to_wire(), |alert| alert.error_code);
+
+        self.close(false, error_code, b"").ok();
+    }
+
     pub(crate) fn close_on_write_error(&mut self, error: &Error) {
         let error_code = Error::InternalError.to_wire();
         match error {
@@ -1674,13 +1699,8 @@ impl Connection {
         }
 
         if !self.flags.contains(InitiatedClientHandshake) {
-            match self.tls_session.process() {
-                Ok(_) => {}
-                Err(Error::Done) => {}
-                Err(e) => {
-                    return Err(e);
-                }
-            };
+            let handshake = self.tls_session.process();
+            self.process_tls_session(handshake, time::Instant::now())?;
             self.flags.insert(InitiatedClientHandshake);
         }
 
@@ -1864,11 +1884,11 @@ impl Connection {
         // Prepare and encode packet header (except for the Length and Packet Number field)
         let space_id = self.get_space_id(pkt_type, path_id)?;
         let (pkt_num, pkt_num_len) = {
-            let pkt_num = self.spaces.next_pkt_num();
-            let space = self.spaces.get_mut(space_id).ok_or(Error::InternalError)?;
-            let largest_acked = space.get_largest_acked_pkt();
-            let pkt_num_len = packet::packet_num_len(pkt_num, largest_acked);
-            (pkt_num, pkt_num_len)
+            let pkt_num_len = match self.next_pkt_num_len {
+                Some((measured_id, pkt_num_len)) if measured_id == space_id => pkt_num_len,
+                _ => self.measure_pkt_num_len(space_id, path_id)?,
+            };
+            (self.spaces.next_pkt_num(), pkt_num_len)
         };
 
         let dcid_seq = self
@@ -2137,6 +2157,8 @@ impl Connection {
             }
         }
 
+        self.next_pkt_num_len = Some((space_id, self.measure_pkt_num_len(space_id, path_id)?));
+
         if pkt_type == PacketType::Handshake {
             self.flags.insert(SentHandshakePacket);
         }
@@ -2222,9 +2244,6 @@ impl Connection {
 
         // Write STREAM frames
         self.try_write_stream_frames(out, st, pkt_type, path_id)?;
-
-        // Write a NEW_TOKEN frame
-        self.try_write_new_token_frame(out, st, pkt_type, path_id)?;
 
         // Write a PING frame
         if ((st.ack_elicit_required && !st.ack_eliciting)
@@ -2581,11 +2600,6 @@ impl Connection {
                 }
             };
 
-            // Adjust the stream window size automatically.
-            stream
-                .recv
-                .autotune_window(now, path.recovery.rtt.smoothed_rtt());
-
             let frame = frame::Frame::MaxStreamData {
                 stream_id,
                 max: stream.recv.max_data_next(),
@@ -2595,28 +2609,13 @@ impl Connection {
             st.ack_eliciting = true;
             st.in_flight = true;
 
-            let recv_win = stream.recv.window();
             // Apply the new flow control limit.
-            stream.recv.update_max_data(now);
+            stream.recv.update_max_data();
             self.streams.mark_almost_full(stream_id, false);
-
-            // Ensure that the connection window always has some room
-            // compared to the stream window.
-            self.streams.ensure_window_lower_bound(
-                (recv_win as f64 * crate::CONNECTION_WINDOW_FACTOR) as u64,
-            );
-
-            // When MAX_STREAM_DATA is sent, trigger MAX_DATA as well to avoid a
-            // potential race condition.
-            self.streams.rx_almost_full = true
         }
 
         // Create MAX_DATA frame if needed.
         if self.streams.need_send_max_data() {
-            // Adjust the connection window size automatically.
-            self.streams
-                .autotune_window(now, path.recovery.rtt.smoothed_rtt());
-
             let frame = frame::Frame::MaxData {
                 max: self.streams.max_rx_data_next(),
             };
@@ -2627,7 +2626,7 @@ impl Connection {
 
             self.streams.rx_almost_full = false;
             // Apply the new flow control limit.
-            self.streams.update_max_rx_data(now);
+            self.streams.update_max_rx_data();
         }
 
         // Create STOP_SENDING frames if needed.
@@ -3008,35 +3007,6 @@ impl Connection {
         Ok(())
     }
 
-    /// Populate NewToken frame to packet payload buffer.
-    fn try_write_new_token_frame(
-        &mut self,
-        out: &mut [u8],
-        st: &mut FrameWriteStatus,
-        pkt_type: PacketType,
-        path_id: usize,
-    ) -> Result<()> {
-        if !(pkt_type == PacketType::OneRTT
-            && self.token.is_some()
-            && !self.is_closing()
-            && self.paths.get(path_id)?.active()
-            && self.flags.contains(NeedSendNewToken))
-        {
-            return Ok(());
-        }
-
-        let frame = Frame::NewToken {
-            token: self.token.clone().unwrap(), // always success
-        };
-
-        Connection::write_frame_to_packet(frame, out, st)?;
-        st.ack_eliciting = true;
-        st.in_flight = true;
-        self.flags.remove(NeedSendNewToken);
-
-        Ok(())
-    }
-
     /// Populate buffered frame to packet payload buffer.
     fn try_write_buffered_frames(
         &mut self,
@@ -3237,12 +3207,6 @@ impl Connection {
                     // lost.
                     Frame::RetireConnectionId { seq_num } => {
                         self.cids.mark_dcid_to_retire(seq_num, true);
-                    }
-
-                    // NEW_TOKEN frames are retransmitted if the packet
-                    // containing them is lost.
-                    Frame::NewToken { .. } => {
-                        self.flags.insert(NeedSendNewToken);
                     }
 
                     // Data sent in CRYPTO frames is retransmitted according to
@@ -3929,6 +3893,16 @@ impl Connection {
         }
     }
 
+    /// Measure the length of the next packet number in the specified space.
+    fn measure_pkt_num_len(&self, space_id: SpaceId, path_id: usize) -> Result<usize> {
+        let recovery = &self.paths.get(path_id)?.recovery;
+        Ok(packet::packet_num_len(
+            self.spaces.next_pkt_num(),
+            self.spaces.least_awaited_pkt_num(space_id),
+            recovery.congestion.congestion_window() / recovery.max_datagram_size as u64,
+        ))
+    }
+
     /// Whether encryption on the specified packet type should be disabled
     fn is_encryption_disabled(&self, pkt_type: PacketType) -> bool {
         pkt_type == PacketType::OneRTT && self.flags.contains(DisableEncryption)
@@ -3975,8 +3949,31 @@ impl Connection {
         self.tls_session.session()
     }
 
+    /// Take the sessions received so far. Chrome holds them back until it can store the settings
+    /// of the server with them.
     pub fn take_received_sessions(&mut self) -> Vec<Vec<u8>> {
-        self.tls_session.take_received_sessions()
+        let Some(settings) = &self.peer_settings else {
+            return vec![];
+        };
+        let mut sessions = self.tls_session.take_received_sessions();
+
+        for session in &mut sessions {
+            for (id, value) in settings {
+                session.extend_from_slice(&id.to_be_bytes());
+                session.extend_from_slice(&value.to_be_bytes());
+            }
+        }
+
+        sessions
+    }
+
+    /// Return the settings that early data was sent with, if any was.
+    pub(crate) fn early_data_settings(&self) -> Option<&[(u64, u64)]> {
+        self.early_data_settings.as_deref()
+    }
+
+    pub(crate) fn set_peer_settings(&mut self, settings: Vec<(u64, u64)>) {
+        self.peer_settings = Some(settings);
     }
 
     pub fn check_handshake_flight_sent(&self) -> bool {
@@ -4103,14 +4100,18 @@ impl Connection {
             return;
         }
         self.tls_session.drop_keys(level);
-        let mut crypto_streams = self.crypto_streams.borrow_mut();
-        crypto_streams.clear(level);
+        self.crypto_streams.borrow_mut().clear(level);
 
         // When Initial and Handshake packet protection keys are discarded, all
         // packets that were sent with those keys can no longer be acknowledged
         // because their acknowledgments cannot be processed.
         // The sender MUST discard all recovery state associated with those
         // packets and MUST remove them from the count of bytes in flight.
+        self.reset_recovery(sid, now);
+    }
+
+    /// Forget the packets sent in a packet number space.
+    fn reset_recovery(&mut self, sid: SpaceId, now: time::Instant) {
         let handshake_status = self.handshake_status();
         if let Ok(path) = self.paths.get_active_mut() {
             path.recovery
@@ -4184,11 +4185,6 @@ impl Connection {
     /// Return true if the destination CID is zero length
     pub fn zero_length_dcid(&self) -> bool {
         self.cids.zero_length_dcid()
-    }
-
-    /// Return original destination cid
-    pub(crate) fn odcid(&self) -> Option<ConnectionId> {
-        self.odcid
     }
 
     /// Return the unique trace id.
@@ -4529,6 +4525,22 @@ impl Connection {
         self.streams.stream_fin_received(stream_id)
     }
 
+    pub(crate) fn stream_fin_behind_start(&self, stream_id: u64) -> bool {
+        self.streams.stream_fin_behind_start(stream_id)
+    }
+
+    pub(crate) fn mark_peer_going_away(&mut self) {
+        self.streams.is_peer_going_away = true;
+    }
+
+    pub(crate) fn stream_reset_received(&self, stream_id: u64) -> bool {
+        self.streams.stream_reset_received(stream_id)
+    }
+
+    pub(crate) fn peer_max_bidi_streams(&self) -> u64 {
+        self.streams.peer_max_streams(true)
+    }
+
     /// Set user context for a stream.
     pub fn stream_set_context<T: Any + Send + Sync>(
         &mut self,
@@ -4584,7 +4596,7 @@ impl Connection {
         let handshake = self.tls_session.process();
 
         if let Err(error) = self.process_tls_session(handshake, time::Instant::now()) {
-            self.close(false, error.to_wire(), b"").ok();
+            self.close_on_error(&error);
         }
 
         self.mark_tickable(true);
@@ -4592,11 +4604,9 @@ impl Connection {
 
     /// Client start handshake.
     pub(crate) fn start_handshake(&mut self) -> Result<()> {
-        match self.tls_session.process() {
-            Ok(_) => Ok(()),
-            Err(Error::Done) => Ok(()),
-            Err(e) => Err(e),
-        }
+        let handshake = self.tls_session.process();
+
+        self.process_tls_session(handshake, time::Instant::now())
     }
 
     /// Return an endpoint-facing event.
@@ -4879,7 +4889,7 @@ impl CryptoStreams {
     /// stream data. QUIC relies on the implementation to avoid excessive
     /// buffering of data
     fn new_stream() -> Stream {
-        Stream::new(true, true, u64::MAX, u64::MAX, stream::MAX_STREAM_WINDOW)
+        Stream::new(true, true, u64::MAX, u64::MAX)
     }
 }
 
@@ -4948,9 +4958,6 @@ fn describe_encryption_level(level: Level) -> &'static str {
 #[repr(u32)]
 #[derive(Clone, Copy)]
 enum ConnectionFlags {
-    /// The version negotiation has been performed.
-    DidVersionNegotiation = 1 << 0,
-
     /// The stateless retry has been performed.
     DidRetry = 1 << 1,
 
@@ -4990,9 +4997,6 @@ enum ConnectionFlags {
     /// An ack-eliciting packet should be sent.
     NeedSendAckEliciting = 1 << 13,
 
-    /// A NewToken frame should be sent.
-    NeedSendNewToken = 1 << 14,
-
     /// A HandshakeDone frame should be sent.
     NeedSendHandshakeDone = 1 << 15,
 
@@ -5025,7 +5029,6 @@ enum ConnectionFlags {
 }
 
 /// Statistics about a QUIC connection.
-#[repr(C)]
 #[derive(Default)]
 pub struct ConnectionStats {
     /// Total number of received packets.
@@ -5126,13 +5129,18 @@ pub(crate) mod stream;
 pub(crate) mod timer;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::collections::BTreeMap;
+    use std::ops::Range;
+    use std::sync::Arc;
+
     use super::*;
     use crate::Endpoint;
     use crate::PacketSendHandler;
     use crate::TransportHandler;
     use crate::ranges::RangeSet;
     use crate::tls::Algorithm;
+    use crate::tls::Open;
     use crate::tls::Seal;
     use crate::tls::TlsConfig;
     use crate::tls::key;
@@ -5253,6 +5261,62 @@ mod tests {
     }
 
     #[test]
+    fn the_same_client_hello_is_sent_again_after_a_retry() {
+        let mut client = create_client();
+        let send_hello = |client: &mut Connection| {
+            let mut hello = BTreeMap::new();
+            let mut pkt_nums = Vec::new();
+            let mut token = None;
+            for _ in 0..2 {
+                let mut datagram = [0; 1500];
+                let (written, _) = client.send(&mut datagram).unwrap();
+                let (hdr, _) = PacketHeader::from_bytes(&datagram[..written], 0).unwrap();
+                let (pkt_num, frames) = open_initial_packet(&mut datagram[..written]);
+                token = hdr.token;
+                pkt_nums.push(pkt_num);
+                for frame in frames {
+                    if let Frame::Crypto { offset, data, .. } = frame {
+                        hello.extend((offset..).zip(data));
+                    }
+                }
+            }
+            (hello, pkt_nums, token)
+        };
+        let (hello, pkt_nums, token) = send_hello(&mut client);
+        assert_eq!((pkt_nums, token), (vec![1, 2], None));
+
+        let original_dcid = client.dcid().unwrap();
+        let retry_scid = [7; 8];
+        let mut retry = [0; 1500];
+        let length = packet::retry(
+            &retry_scid,
+            &client.scid().unwrap(),
+            &original_dcid,
+            ADDRESS_TOKEN,
+            client.version,
+            &mut retry,
+        )
+        .unwrap();
+        let info = PacketInfo {
+            src: "127.0.0.1:443".parse().unwrap(),
+            dst: "127.0.0.1:50000".parse().unwrap(),
+            time: time::Instant::now(),
+            ecn_codepoint: EcnCodepoint::default(),
+        };
+        client.recv(&mut retry[..length], &info).unwrap();
+        assert_eq!(*client.dcid().unwrap(), retry_scid);
+
+        let (hello_again, pkt_nums, token) = send_hello(&mut client);
+        assert!(!hello.is_empty());
+        assert_eq!(hello_again, hello);
+        assert_eq!(
+            (pkt_nums, token),
+            (vec![3, 4], Some(ADDRESS_TOKEN.to_vec()))
+        );
+        assert!(client.send(&mut [0; 1500]).is_err());
+    }
+
+    #[test]
     fn an_initial_packet_with_only_an_ack_carries_its_padding_inside_as_chrome_does() {
         let mut client = create_client();
         for _ in 0..2 {
@@ -5292,6 +5356,8 @@ mod tests {
     const PEER_TRANSPORT_ERROR_CODE: u64 = 0xa;
 
     const PEER_CLOSE_REASON: &[u8] = b"peer close";
+    const UNEXPECTED_MESSAGE_ALERT: u64 = 10;
+    const UNKNOWN_HANDSHAKE_MESSAGE: &[u8] = &[0xff, 0, 0, 1, 0];
     const SERVER_UNI_STREAM_ID: u64 = 3;
     const SERVER_ANSWER: &[u8] = b"answer";
     const ADDRESS_TOKEN: &[u8] = b"token";
@@ -6249,7 +6315,7 @@ mod tests {
             dcid: client.cids.get_dcid(dcid_seq).unwrap().cid,
             scid: ConnectionId::default(),
             pkt_num: 0,
-            pkt_num_len: packet::packet_num_len(client.spaces.next_pkt_num(), None),
+            pkt_num_len: 1,
             token: None,
             key_phase: false,
         };
@@ -6435,7 +6501,7 @@ mod tests {
             dcid: ConnectionId::default(),
             scid: original_dcid,
             pkt_num: 0,
-            pkt_num_len: 1,
+            pkt_num_len: 4,
             token: None,
             key_phase: false,
         };
@@ -6764,5 +6830,689 @@ mod tests {
             ),
             "QuicConnection::OnConnectionCloseFrame returns connected_, false after TearDownLocalConnectionState, so QuicFramer::ProcessIetfFrameData stops at the CONNECTION_CLOSE without parsing the frames after it, a second close and a HANDSHAKE_DONE an Initial packet may not carry, and OnPacketComplete leaves the packet alone"
         );
+    }
+
+    #[test]
+    fn a_packet_a_server_must_not_send_closes_the_connection_with_the_code_chrome_reports() {
+        let build_ack = |packet_number: u64| {
+            let mut ack_ranges = RangeSet::default();
+            ack_ranges.add_elem(packet_number);
+
+            Frame::Ack {
+                ack_delay: 0,
+                ack_ranges,
+                ecn_counts: None,
+            }
+        };
+
+        for (frames, error_code) in [
+            (vec![build_ack(1)], None),
+            (vec![build_ack(2)], Some(0x7)),
+            (vec![], Some(0x7)),
+            (
+                vec![Frame::NewToken {
+                    token: PEER_CLOSE_REASON.to_vec(),
+                }],
+                Some(0xa),
+            ),
+            (
+                vec![Frame::Crypto {
+                    offset: 0,
+                    length: UNKNOWN_HANDSHAKE_MESSAGE.len(),
+                    data: Bytes::from_static(UNKNOWN_HANDSHAKE_MESSAGE),
+                }],
+                Some(0x100 + UNEXPECTED_MESSAGE_ALERT),
+            ),
+        ] {
+            let mut client = create_client();
+            send_client_hello(&mut client);
+            client
+                .spaces
+                .get_mut(SpaceId::Initial)
+                .unwrap()
+                .next_pkt_num = 2;
+            let mut datagram = seal_server_initial_packet(&client, &frames);
+
+            let _ = client.recv(&mut datagram, &build_received_packet_info());
+
+            assert_eq!(
+                client.local_error().map(|error| error.error_code),
+                error_code,
+                "{frames:?}"
+            );
+        }
+    }
+
+    fn finish_handshake_with(build_parameters: impl FnOnce(&Connection) -> Vec<u8>) -> Connection {
+        let mut tls_config = TlsConfig::new_client_config(vec![b"h3".to_vec()], false).unwrap();
+        tls_config.set_verify(false);
+        let mut config = Config::new().unwrap();
+        config.set_omit_client_initial_scid(true);
+        config.set_initial_max_data(1 << 26);
+        config.set_initial_max_stream_data_bidi_local(1 << 25);
+        config.set_tls_config(tls_config);
+        let info = build_received_packet_info();
+        let mut client = Connection::new_client(
+            &ConnectionId::default(),
+            info.dst,
+            info.src,
+            Some("example.com"),
+            &config,
+        )
+        .unwrap();
+
+        client.odcid = client.dcid().ok();
+
+        let mut client_hello = BTreeMap::new();
+        for _ in 0..2 {
+            let mut datagram = [0; 1500];
+            let (written, _) = client.send(&mut datagram).unwrap();
+            for frame in open_initial_packet(&mut datagram[..written]).1 {
+                if let Frame::Crypto { offset, data, .. } = frame {
+                    client_hello.insert(offset, data);
+                }
+            }
+        }
+
+        let certified = rcgen::generate_simple_self_signed(vec!["example.com".into()]).unwrap();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der());
+        let mut server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![certified.cert.der().clone()], key.into())
+        .unwrap();
+        server_config.alpn_protocols = vec![b"h3".to_vec()];
+        let mut server = rustls::quic::ServerConnection::new(
+            Arc::new(server_config),
+            rustls::quic::Version::V1,
+            build_parameters(&client),
+        )
+        .unwrap();
+        for data in client_hello.values() {
+            server.read_hs(data).unwrap();
+        }
+
+        for space_id in [SpaceId::Initial, SpaceId::Handshake] {
+            let mut messages = Vec::new();
+            server.write_hs(&mut messages);
+            let frame = Frame::Crypto {
+                offset: 0,
+                length: messages.len(),
+                data: messages.into(),
+            };
+            receive_frame(&mut client, frame, space_id);
+        }
+
+        client
+    }
+
+    fn receive_frame(client: &mut Connection, frame: Frame, space_id: SpaceId) {
+        let hdr = PacketHeader {
+            pkt_type: PacketType::OneRTT,
+            version: client.version,
+            dcid: ConnectionId::default(),
+            scid: ConnectionId::default(),
+            pkt_num: 0,
+            pkt_num_len: 4,
+            token: None,
+            key_phase: false,
+        };
+
+        if let Err(error) = client.recv_frame(frame, &hdr, 0, space_id, time::Instant::now()) {
+            client.close_on_error(&error);
+        }
+    }
+
+    fn name_connection_ids(client: &Connection) -> Vec<u8> {
+        let connection_id = client.dcid().unwrap();
+        let id_length = connection_id.len() as u8;
+
+        [
+            &[0x00, id_length],
+            &connection_id[..],
+            &[0x0f, id_length],
+            &connection_id[..],
+        ]
+        .concat()
+    }
+
+    pub(crate) fn create_established_client() -> Connection {
+        const LIMITS: [u8; 26] = [
+            0x04, 4, 0x80, 0x10, 0, 0, 0x06, 4, 0x80, 0x10, 0, 0, 0x07, 4, 0x80, 0x10, 0, 0, 0x08,
+            2, 0x40, 100, 0x09, 2, 0x40, 100,
+        ];
+
+        finish_handshake_with(|client| [name_connection_ids(client), LIMITS.to_vec()].concat())
+    }
+
+    pub(crate) fn receive_data_frame(client: &mut Connection, frame: Frame) {
+        receive_frame(client, frame, SpaceId::Data);
+    }
+
+    pub(crate) fn read_close(client: &Connection) -> Option<(bool, u64)> {
+        client
+            .local_error()
+            .map(|error| (error.is_app, error.error_code))
+    }
+
+    #[test]
+    fn a_raised_limit_of_a_stream_leaves_without_one_of_the_connection() {
+        const CHUNK_LENGTH: usize = 1 << 20;
+
+        let mut client = create_established_client();
+        client.flags.insert(SentHandshakePacket);
+        let stream_id = client.stream_bidi_new(0, false).unwrap();
+        for index in 0..17 {
+            receive_data_frame(
+                &mut client,
+                Frame::Stream {
+                    stream_id,
+                    offset: index * CHUNK_LENGTH as u64,
+                    length: CHUNK_LENGTH,
+                    fin: false,
+                    data: vec![0; CHUNK_LENGTH].into(),
+                },
+            );
+            client
+                .stream_read(stream_id, &mut vec![0; CHUNK_LENGTH])
+                .unwrap();
+        }
+
+        while client.send(&mut [0; 1500]).is_ok() {}
+
+        assert_eq!(
+            client
+                .spaces
+                .get(SpaceId::Data)
+                .unwrap()
+                .sent
+                .iter()
+                .flat_map(|sent| &sent.frames)
+                .filter(|frame| matches!(
+                    frame,
+                    Frame::MaxData { .. } | Frame::MaxStreamData { .. }
+                ))
+                .collect::<Vec<_>>(),
+            [&Frame::MaxStreamData {
+                stream_id,
+                max: (17 * CHUNK_LENGTH as u64) + (1 << 25),
+            }]
+        );
+    }
+
+    #[test]
+    fn transport_parameters_of_a_server_fail_the_handshake_only_where_chrome_fails_it() {
+        const FAILED: Option<u64> = Some(0xa);
+        const PREFERRED_ADDRESS: [u8; 43] = {
+            let mut parameter = [0; 43];
+            parameter[0] = 0x0d;
+            parameter[1] = 41;
+            parameter
+        };
+        const STREAMS_ABOVE_LIMIT: [u8; 8] = [0xd0, 0, 0, 0, 0, 0, 0, 1];
+        const MIN_ACK_DELAY: [u8; 8] = [0xc0, 0, 0, 0, 0xff, 0x04, 0xde, 0x1b];
+
+        for (name, parameters, error_code) in [
+            ("none besides the connection ids", vec![], None),
+            ("an unknown one", vec![0x1b, 2, 1, 2], None),
+            (
+                "more bidirectional streams than 2^60",
+                [&[0x08, 8], &STREAMS_ABOVE_LIMIT[..]].concat(),
+                None,
+            ),
+            (
+                "more unidirectional streams than 2^60",
+                [&[0x09, 8], &STREAMS_ABOVE_LIMIT[..]].concat(),
+                None,
+            ),
+            (
+                "two preferred addresses",
+                [PREFERRED_ADDRESS; 2].concat(),
+                None,
+            ),
+            (
+                "the padding to discard twice",
+                [0x57, 0x3e, 1, 0].repeat(2),
+                None,
+            ),
+            (
+                "the retired version of Google with a length of its own",
+                vec![0x80, 0, 0x47, 0x52, 2, 0, 1],
+                None,
+            ),
+            (
+                "the round trip time of a client, left empty",
+                vec![0x71, 0x27, 1, 0],
+                None,
+            ),
+            (
+                "the shortest ack delay at the longest one",
+                [&MIN_ACK_DELAY[..], &[4, 0x80, 0, 0x61, 0xa8]].concat(),
+                None,
+            ),
+            (
+                "the shortest ack delay above the longest one",
+                [&MIN_ACK_DELAY[..], &[4, 0x80, 0, 0x61, 0xa9]].concat(),
+                FAILED,
+            ),
+            ("a byte behind the idle timeout", vec![1, 2, 30, 0], FAILED),
+            (
+                "a byte behind the preferred address",
+                [&[0x0d, 42], &PREFERRED_ADDRESS[2..], &[0]].concat(),
+                FAILED,
+            ),
+            (
+                "a preferred address with a connection id of 21 bytes",
+                [&[0x0d, 62], &[0; 24][..], &[21], &[0; 37]].concat(),
+                FAILED,
+            ),
+            ("a value for the ban on migration", vec![0x0c, 1, 0], FAILED),
+            (
+                "a value for reliable resets",
+                vec![0xc0, 0x17, 0xf7, 0x58, 0x6d, 0x2c, 0xb5, 0x71, 1, 0],
+                FAILED,
+            ),
+            ("a value for SCONE", vec![0x61, 0x9e, 1, 0], FAILED),
+            (
+                "another version than the one in use",
+                vec![0x11, 4, 0, 0, 0, 2],
+                FAILED,
+            ),
+            (
+                "the handshake message of a client",
+                vec![0x66, 0xab, 1, 0],
+                FAILED,
+            ),
+            (
+                "the server name of a client",
+                vec![0xa1, 0x9b, 0xbc, 0xd0, 1, 0],
+                FAILED,
+            ),
+            (
+                "the round trip time of a client",
+                vec![0x71, 0x27, 1, 1],
+                FAILED,
+            ),
+            ("a second idle timeout", [1, 1, 30].repeat(2), FAILED),
+            ("a number cut short", vec![0x04, 1, 0xc0], FAILED),
+            ("a parameter cut short", vec![0x04, 8, 0], FAILED),
+            ("an ack delay exponent of 21", vec![0x0a, 1, 21], FAILED),
+            (
+                "an ack delay of 2^14",
+                vec![0x0b, 4, 0x80, 0, 0x40, 0],
+                FAILED,
+            ),
+            (
+                "a UDP payload below 1200",
+                vec![0x03, 2, 0x44, 0xaf],
+                FAILED,
+            ),
+            ("a single connection id", vec![0x0e, 1, 1], FAILED),
+            ("a short reset token", vec![0x02, 1, 0], FAILED),
+            ("a retry that never was", vec![0x10, 1, 0], FAILED),
+        ] {
+            let client =
+                finish_handshake_with(|client| [name_connection_ids(client), parameters].concat());
+
+            assert_eq!(
+                (read_close(&client), client.is_established()),
+                (
+                    error_code.map(|error_code| (false, error_code)),
+                    error_code.is_none()
+                ),
+                "{name}"
+            );
+        }
+
+        for (name, parameter_id) in [
+            ("the original destination connection id is missing", 0x0f),
+            ("the initial source connection id is missing", 0x00),
+        ] {
+            let client = finish_handshake_with(|client| {
+                let connection_id = client.dcid().unwrap();
+
+                [
+                    &[parameter_id, connection_id.len() as u8],
+                    &connection_id[..],
+                ]
+                .concat()
+            });
+
+            assert_eq!(
+                client.local_error().map(|error| error.error_code),
+                FAILED,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn stream_frames_a_server_must_not_send_close_the_connection_only_with_the_codes_of_chrome() {
+        const REQUEST: u64 = 0;
+        const CONTROL: u64 = 2;
+        const SERVER_CONTROL: u64 = 3;
+        const SERVER_BIDIRECTIONAL: u64 = 1;
+        const SERVER_STREAM_LIMIT: u64 = 103;
+        const FIRST_REFUSED_SERVER_STREAM: u64 = 3 + 4 * SERVER_STREAM_LIMIT;
+        const ABOVE_STREAM_LIMIT: u64 = (1 << 60) + 1;
+        const INTERNAL_ERROR: Option<u64> = Some(0x1);
+        const STREAM_STATE_ERROR: Option<u64> = Some(0x5);
+        const FINAL_SIZE_ERROR: Option<u64> = Some(0x6);
+        const PROTOCOL_VIOLATION: Option<u64> = Some(0xa);
+
+        let send = |offset: u64, length: usize, fin: bool| Frame::Stream {
+            stream_id: REQUEST,
+            offset,
+            length,
+            fin,
+            data: vec![0; length].into(),
+        };
+        let write = |stream_id: u64, fin: bool| Frame::Stream {
+            stream_id,
+            offset: 0,
+            length: 1,
+            fin,
+            data: vec![0].into(),
+        };
+        let write_pieces = |count: u64| (0..count).map(|index| send(index * 2, 1, false)).collect();
+        let reset = |final_size: u64| Frame::ResetStream {
+            stream_id: REQUEST,
+            error_code: 0,
+            final_size,
+        };
+
+        for (name, is_given_up, frames, error_code) in [
+            (
+                "MAX_STREAM_DATA for a stream of the server",
+                false,
+                vec![Frame::MaxStreamData {
+                    stream_id: SERVER_CONTROL,
+                    max: 1,
+                }],
+                PROTOCOL_VIOLATION,
+            ),
+            (
+                "STOP_SENDING for a stream of the server",
+                false,
+                vec![Frame::StopSending {
+                    stream_id: SERVER_CONTROL,
+                    error_code: 0,
+                }],
+                PROTOCOL_VIOLATION,
+            ),
+            (
+                "RESET_STREAM for a stream only the client writes",
+                false,
+                vec![Frame::ResetStream {
+                    stream_id: CONTROL,
+                    error_code: 0,
+                    final_size: 0,
+                }],
+                PROTOCOL_VIOLATION,
+            ),
+            (
+                "STREAM_DATA_BLOCKED for a stream only the client writes",
+                false,
+                vec![Frame::StreamDataBlocked {
+                    stream_id: CONTROL,
+                    max: 0,
+                }],
+                None,
+            ),
+            (
+                "MAX_STREAMS above 2^60",
+                false,
+                vec![Frame::MaxStreams {
+                    bidi: true,
+                    max: ABOVE_STREAM_LIMIT,
+                }],
+                PROTOCOL_VIOLATION,
+            ),
+            (
+                "STREAMS_BLOCKED above 2^60",
+                false,
+                vec![Frame::StreamsBlocked {
+                    bidi: false,
+                    max: ABOVE_STREAM_LIMIT,
+                }],
+                PROTOCOL_VIOLATION,
+            ),
+            (
+                "a stream of the server beyond the limit",
+                false,
+                vec![write(FIRST_REFUSED_SERVER_STREAM, false)],
+                PROTOCOL_VIOLATION,
+            ),
+            (
+                "a bidirectional stream of the server",
+                false,
+                vec![write(SERVER_BIDIRECTIONAL, false)],
+                PROTOCOL_VIOLATION,
+            ),
+            (
+                "data for a stream only the client writes",
+                false,
+                vec![write(CONTROL, false)],
+                STREAM_STATE_ERROR,
+            ),
+            (
+                "an end for a stream only the client writes",
+                false,
+                vec![write(CONTROL, true)],
+                PROTOCOL_VIOLATION,
+            ),
+            (
+                "STOP_SENDING for a stream only the client writes",
+                false,
+                vec![Frame::StopSending {
+                    stream_id: CONTROL,
+                    error_code: 0,
+                }],
+                PROTOCOL_VIOLATION,
+            ),
+            (
+                "MAX_STREAMS above 2^32",
+                false,
+                vec![Frame::MaxStreams {
+                    bidi: true,
+                    max: 1 << 32,
+                }],
+                PROTOCOL_VIOLATION,
+            ),
+            (
+                "STREAMS_BLOCKED at the limit",
+                false,
+                vec![Frame::StreamsBlocked {
+                    bidi: false,
+                    max: SERVER_STREAM_LIMIT,
+                }],
+                None,
+            ),
+            (
+                "STREAMS_BLOCKED above the limit",
+                false,
+                vec![Frame::StreamsBlocked {
+                    bidi: false,
+                    max: SERVER_STREAM_LIMIT + 1,
+                }],
+                PROTOCOL_VIOLATION,
+            ),
+            ("data in 9999 pieces", false, write_pieces(9_999), None),
+            (
+                "data in 10000 pieces",
+                false,
+                write_pieces(10_000),
+                PROTOCOL_VIOLATION,
+            ),
+            (
+                "data behind the end",
+                false,
+                vec![send(0, 2, true), send(2, 1, false)],
+                PROTOCOL_VIOLATION,
+            ),
+            (
+                "an end below the data received",
+                false,
+                vec![send(0, 2, false), send(0, 1, true)],
+                INTERNAL_ERROR,
+            ),
+            (
+                "an end below the data received on a stream given up",
+                true,
+                vec![send(0, 2, false), send(0, 1, true)],
+                FINAL_SIZE_ERROR,
+            ),
+            (
+                "a second end below the first one",
+                false,
+                vec![send(1, 1, true), send(0, 1, true)],
+                INTERNAL_ERROR,
+            ),
+            (
+                "a reset at another size than the end",
+                false,
+                vec![send(0, 2, true), reset(3)],
+                PROTOCOL_VIOLATION,
+            ),
+            (
+                "a reset below the data received",
+                false,
+                vec![send(0, 2, false), reset(1)],
+                None,
+            ),
+            (
+                "a reset below the data received on a stream given up",
+                true,
+                vec![send(0, 2, false), reset(1)],
+                FINAL_SIZE_ERROR,
+            ),
+            (
+                "a second reset at another size",
+                false,
+                vec![reset(1), reset(2)],
+                None,
+            ),
+            (
+                "data behind a reset",
+                false,
+                vec![reset(1), send(1, 1, false)],
+                None,
+            ),
+        ] {
+            let mut client = create_established_client();
+
+            client.stream_bidi_new(0, true).unwrap();
+            client.stream_uni_new(0, true).unwrap();
+            if is_given_up {
+                client.stream_shutdown(REQUEST, Shutdown::Read, 0).unwrap();
+            }
+            for frame in frames {
+                receive_data_frame(&mut client, frame);
+            }
+
+            assert_eq!(
+                read_close(&client),
+                error_code.map(|error_code| (false, error_code)),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_raised_stream_limit_is_announced_at_once_to_a_server_that_waits_at_the_old_one() {
+        const SERVER_STREAM: u64 = 3;
+        let blocked = |max| Frame::StreamsBlocked { bidi: false, max };
+
+        for (is_blocked_before, is_blocked_behind) in [(true, false), (false, true)] {
+            let mut client = create_established_client();
+            let limit = client.streams.max_streams(false);
+
+            if is_blocked_before {
+                receive_data_frame(&mut client, blocked(limit));
+            }
+            receive_data_frame(
+                &mut client,
+                Frame::Stream {
+                    stream_id: SERVER_STREAM,
+                    offset: 0,
+                    length: 1,
+                    fin: true,
+                    data: vec![0].into(),
+                },
+            );
+            client.stream_read(SERVER_STREAM, &mut [0; 2]).unwrap();
+            client.streams.stream_destroy(SERVER_STREAM);
+            if is_blocked_behind {
+                receive_data_frame(&mut client, blocked(limit));
+            }
+
+            assert_eq!(
+                (
+                    client.streams.max_streams_next(false) > limit,
+                    client.streams.should_update_local_max_streams(false)
+                ),
+                (true, is_blocked_behind)
+            );
+        }
+    }
+
+    #[test]
+    fn a_connection_id_of_the_server_is_the_second_one_whether_an_address_or_a_frame_brings_it() {
+        let issue = |seq_num: u64| Frame::NewConnectionId {
+            seq_num,
+            retire_prior_to: 0,
+            conn_id: ConnectionId::new(&[seq_num as u8; 8]),
+            reset_token: ResetToken([0; 16]),
+        };
+        let preferred_address = [&[0x0d, 49], &[0; 24][..], &[8], &[9; 8], &[0; 16]].concat();
+
+        for (parameters, frames, error_code) in [
+            (vec![], vec![issue(1)], None),
+            (vec![], vec![issue(1), issue(2)], Some(0x9)),
+            (preferred_address.clone(), vec![issue(1)], None),
+            (preferred_address, vec![issue(2)], Some(0x9)),
+        ] {
+            let mut client =
+                finish_handshake_with(|client| [name_connection_ids(client), parameters].concat());
+
+            for frame in frames {
+                receive_data_frame(&mut client, frame);
+            }
+
+            assert_eq!(
+                read_close(&client),
+                error_code.map(|error_code| (false, error_code))
+            );
+        }
+    }
+
+    #[test]
+    fn a_version_negotiation_closes_the_connection_silently_whatever_versions_it_lists() {
+        for (versions, is_closed) in [
+            (vec![0x0a; 4], true),
+            (crate::QUIC_VERSION_V1.to_be_bytes().to_vec(), true),
+            (vec![], false),
+            (vec![0x0a; 6], false),
+        ] {
+            let mut client = create_client();
+            send_client_hello(&mut client);
+            let dcid_seq = client.paths.get(0).unwrap().dcid_seq.unwrap();
+            let original_dcid = client.cids.get_dcid(dcid_seq).unwrap().cid;
+            let mut datagram = vec![0x80, 0, 0, 0, 0, 0, original_dcid.len() as u8];
+            datagram.extend_from_slice(&original_dcid);
+            datagram.extend_from_slice(&versions);
+
+            let received = client.recv(&mut datagram, &build_received_packet_info());
+
+            assert_eq!(received == Err(Error::UnknownVersion), is_closed);
+            assert_eq!(client.is_closed(), is_closed);
+
+            if is_closed {
+                assert!(send_first_frame(&mut client).is_none());
+            }
+        }
     }
 }

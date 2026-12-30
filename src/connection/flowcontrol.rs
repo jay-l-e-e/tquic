@@ -12,26 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::time::Duration;
-use std::time::Instant;
-
-/// A flow control implementation that allows the size of the receive buffer to
-/// be auto-tuned.
-///
-/// The basic idea is to start with relatively small initial window size, and
-/// then grow the window as necessary. For simplicity, auto-tuning may increase
-/// the window size, but never decreases (contrast with congestion control).
-///
-/// The ideal size of the window is one that is large enough that it can
-/// encompass the bandwidth delay product (BDP) to the peer.
-///
-/// The algorithm will compare the interval between successive flow control
-/// window updates to the smoothed RTT. If the flow control window is too small
-/// to keep up with the BDP, there will be a window update each RTT.
-/// Alternatively, when the window is sized to the ideal, window updates can be
-/// expected to occur with frequency corresponding to more than the 1 RTT
-/// indicative of blocking, but not too much more. The default target chosen for
-/// auto-tuning corresponds to 2 RTTs.
+/// A flow control implementation with a receive window of one size, as the
+/// client of Chrome grows none of its windows.
+/// See <https://quiche.googlesource.com/quiche/+/ac027f3065b8dcdf268386040785a5dc759f79a9/quiche/quic/core/quic_session.cc>
 #[derive(Default, Debug)]
 pub struct FlowControl {
     /// Number of bytes consumed (cumulative).
@@ -54,28 +37,15 @@ pub struct FlowControl {
 
     /// Receive window, used to update max_data.
     window: u64,
-
-    /// Maximum receive window, used to specify maximum flow control window allowed to reach
-    /// due to window autotuning.
-    max_window: u64,
-
-    /// Timestamp of the last update moment of max_data due to window autotuning.
-    last_updated: Option<Instant>,
 }
 
 impl FlowControl {
-    pub fn new(window: u64, max_window: u64) -> FlowControl {
+    pub fn new(window: u64) -> FlowControl {
         FlowControl {
             max_data: window,
             window,
-            max_window,
             ..FlowControl::default()
         }
-    }
-
-    /// Get the current receive window size.
-    pub fn window(&self) -> u64 {
-        self.window
     }
 
     /// Get the current flow control limit.
@@ -113,26 +83,8 @@ impl FlowControl {
     }
 
     /// Apply the new max_data limit.
-    pub fn update_max_data(&mut self, now: Instant) {
+    pub fn update_max_data(&mut self) {
         self.max_data = self.max_data_next();
-        self.last_updated = Some(now);
-    }
-
-    /// Adjust the window size automatically. If the last update
-    /// is within 2 * srtt, increase the window size by 2, but
-    /// not exceeding the max_window.
-    pub fn autotune_window(&mut self, now: Instant, srtt: Duration) {
-        if let Some(last_updated) = self.last_updated
-            && now - last_updated < srtt * 2
-        {
-            self.window = std::cmp::min(self.window * 2, self.max_window);
-        }
-    }
-
-    /// Ensure that the lower bound of the window is equal to
-    /// the given min_window.
-    pub fn ensure_window_lower_bound(&mut self, min_window: u64) {
-        self.window = std::cmp::max(self.window, min_window);
     }
 }
 
@@ -142,19 +94,17 @@ mod tests {
 
     #[test]
     fn fc_new() {
-        let flow_control = FlowControl::new(100, 200);
+        let flow_control = FlowControl::new(100);
 
         assert_eq!(flow_control.max_data(), 100);
-        assert_eq!(flow_control.window(), 100);
-        assert_eq!(flow_control.max_window, 200);
+        assert_eq!(flow_control.window, 100);
         assert_eq!(flow_control.read_off, 0);
         assert_eq!(flow_control.recv_off, 0);
-        assert_eq!(flow_control.last_updated, None);
     }
 
     #[test]
     fn fc_increase_recv_off() {
-        let mut fc = FlowControl::new(100, 200);
+        let mut fc = FlowControl::new(100);
 
         for (delta, total) in [(10, 10), (20, 30), (30, 60)] {
             fc.increase_recv_off(delta);
@@ -164,7 +114,7 @@ mod tests {
 
     #[test]
     fn fc_update_logic() {
-        let mut fc = FlowControl::new(100, 200);
+        let mut fc = FlowControl::new(100);
 
         for (read_delta, read_off, should_send, max_data_next) in [
             // 1. Initial state
@@ -184,70 +134,7 @@ mod tests {
             assert_eq!(fc.max_data_next(), max_data_next);
         }
 
-        fc.update_max_data(Instant::now());
+        fc.update_max_data();
         assert_eq!(fc.max_data(), 151);
-    }
-
-    #[test]
-    fn fc_autotune_window() {
-        let window = 10;
-        let max_window = 30;
-        let now = Instant::now();
-        let srtt = Duration::from_millis(100);
-        let mut fc = FlowControl::new(window, max_window);
-
-        // 1. Read 6 bytes, available window is 4 < window / 2, need to send max_data.
-        let read_off = 6;
-        fc.increase_read_off(read_off);
-        assert!(fc.should_send_max_data());
-
-        // max_data_next = read_off(6) + window(10) = 16
-        let max_data_next = fc.max_data_next();
-        assert_eq!(max_data_next, read_off + fc.window);
-
-        // 2. Apply the new max_data limit(16), last_updated is set to now.
-        fc.update_max_data(now);
-        assert_eq!(fc.max_data(), max_data_next);
-
-        // 3. Last update is within 2 * srtt, window size should be doubled.
-        fc.autotune_window(now + srtt / 2, srtt);
-        // Window auto-tuned to 20
-        assert_eq!(fc.window, window * 2);
-
-        // 4. Read 5 byte, available window is 9 < window / 2, need to send max_data.
-        let read_off_delta = 5;
-        fc.increase_read_off(read_off_delta);
-        assert!(fc.should_send_max_data());
-
-        // max_data_next = read_off(11) + window(20) = 31
-        let max_data_next = fc.max_data_next();
-        assert_eq!(max_data_next, read_off + read_off_delta + fc.window);
-
-        // 5. Apply the new max_data limit(31), last_updated is set to now.
-        fc.update_max_data(now);
-        assert_eq!(fc.max_data(), max_data_next);
-
-        // 6. Last update is within 2 * srtt, window size should be doubled, but
-        // max_window is 30, so window size should be 30.
-        fc.autotune_window(now + srtt / 2, srtt);
-        // Window auto-tuned to max_window(30)
-        assert_eq!(fc.window, max_window);
-    }
-
-    #[test]
-    fn fc_ensure_window_lower_bound() {
-        let mut fc = FlowControl::new(10, 200);
-
-        for (min_window, window) in [
-            // min_window < window, unchanged
-            (9, 10),
-            // min_window == window, unchanged
-            (10, 10),
-            // min_window > window, updated
-            (11, 11),
-        ] {
-            fc.ensure_window_lower_bound(min_window);
-            assert_eq!(fc.window(), window);
-        }
     }
 }
